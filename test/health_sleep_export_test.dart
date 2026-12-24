@@ -217,6 +217,51 @@ void main() {
       },
     );
 
+    test(
+      'Apple priority writes the same night’s Bevel inputs before backlog',
+      () async {
+        final events = <String>[];
+        final overnight = _overnightBundle();
+
+        final result = await exportPriorityAppleBevelBeforeBulk(
+          newestFirstDays: [
+            MapEntry('2026-08-06', <String, dynamic>{}),
+            MapEntry('2026-08-05', overnight),
+            MapEntry('2026-08-04', _overnightBundle()),
+          ],
+          writeBevelInputs: (date, bundle) async {
+            expect(bundle, same(overnight));
+            events.add('sleep+rhr+hrv:$date');
+            return true;
+          },
+          exportBulk: (date) async => events.add('bulk:$date'),
+        );
+
+        expect(result.date, '2026-08-05');
+        expect(result.succeeded, isTrue);
+        expect(events, ['sleep+rhr+hrv:2026-08-05', 'bulk:2026-08-05']);
+      },
+    );
+
+    test('Apple priority scan retains only the selected newest bundle', () {
+      final source = File('lib/health/health_export.dart').readAsStringSync();
+      final start = source.indexOf(
+        'if (isApple) {',
+        source.indexOf('exportPriorityOrBulk'),
+      );
+      final apple = source.substring(
+        start,
+        source.indexOf('return exportBulk(null);', start),
+      );
+
+      expect(
+        apple,
+        contains('MapEntry<String, Map<String, dynamic>>? priorityDay'),
+      );
+      expect(apple, contains('break;'));
+      expect(apple, isNot(contains('final newestFirst = <MapEntry')));
+    });
+
     test('Android generic cleanup never deletes sleep records', () {
       final types = healthDeleteTypes(isApplePlatform: false);
 
@@ -276,9 +321,13 @@ void main() {
         night: night,
       );
       expect(window.start, DateTime(2026, 8, 4, 12));
-      expect(window.end, DateTime(2026, 8, 5, 12), reason:
-          'noon-to-noon only — the old calendar-day union reached into the '
-          'previous night and deleted samples nothing ever rewrites');
+      expect(
+        window.end,
+        DateTime(2026, 8, 5, 12),
+        reason:
+            'noon-to-noon only — the old calendar-day union reached into the '
+            'previous night and deleted samples nothing ever rewrites',
+      );
 
       // No night to write — nothing to widen for, and the day window still has
       // to be swept so stale samples from an earlier export go.
@@ -405,15 +454,19 @@ void main() {
           ifAbsent: () => stage.duration.inMinutes,
         );
       }
-      expect(minutesByStage, {
-        HealthSleepStage.awake: 32,
-        HealthSleepStage.rem: 95,
-        HealthSleepStage.light: 318,
-        HealthSleepStage.deep: 16,
-      }, reason:
-          '07:36–07:46 had no label and stays unwritten — unobserved time '
-          'belongs to neither sleep nor wake, so Time Asleep is the sum of '
-          'the MEASURED stages only');
+      expect(
+        minutesByStage,
+        {
+          HealthSleepStage.awake: 32,
+          HealthSleepStage.rem: 95,
+          HealthSleepStage.light: 318,
+          HealthSleepStage.deep: 16,
+        },
+        reason:
+            '07:36–07:46 had no label and stays unwritten — unobserved time '
+            'belongs to neither sleep nor wake, so Time Asleep is the sum of '
+            'the MEASURED stages only',
+      );
     });
 
     test(
@@ -496,72 +549,62 @@ void main() {
       expect(args['stages'] as List, hasLength(6));
     });
 
-    test(
-      'an empty normalized hypnogram is a benign no-op — it never replaces '
-      'native data, and it must not fail the whole day\'s export',
-      () async {
-        const channel = MethodChannel('openstrap/test_health_connect_empty');
-        var calls = 0;
+    test('an empty normalized hypnogram is a benign no-op — it never replaces '
+        'native data, and it must not fail the whole day\'s export', () async {
+      const channel = MethodChannel('openstrap/test_health_connect_empty');
+      var calls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            calls++;
+            return true;
+          });
+      addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(channel, (call) async {
-              calls++;
-              return true;
-            });
-        addTearDown(() {
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              .setMockMethodCallHandler(channel, null);
-        });
-        final exporter = HealthConnectSleepSessionExporter(
-          writer: MethodChannelHealthConnectSleepSessionWriter(
-            channel: channel,
-          ),
-        );
-        final bundle = _overnightBundle();
-        ((bundle['series'] as Map)['hypnogram'] as List).clear();
+            .setMockMethodCallHandler(channel, null);
+      });
+      final exporter = HealthConnectSleepSessionExporter(
+        writer: MethodChannelHealthConnectSleepSessionWriter(channel: channel),
+      );
+      final bundle = _overnightBundle();
+      ((bundle['series'] as Map)['hypnogram'] as List).clear();
 
-        expect(
-          await exporter.replace(bundle),
-          isTrue,
-          reason:
-              'false is a HARD failure for the entire day in health_export.dart '
-              '(success = false stops the cursor advancing), so a missing '
-              'hypnogram used to withhold steps/calories/HR too. Imported days '
-              'carry a sleep window with no substrate to stage from, so they '
-              'could never export at all.',
-        );
-        expect(calls, 0, reason: 'empty stages must not delete native sleep');
-      },
-    );
+      expect(
+        await exporter.replace(bundle),
+        isTrue,
+        reason:
+            'false is a HARD failure for the entire day in health_export.dart '
+            '(success = false stops the cursor advancing), so a missing '
+            'hypnogram used to withhold steps/calories/HR too. Imported days '
+            'carry a sleep window with no substrate to stage from, so they '
+            'could never export at all.',
+      );
+      expect(calls, 0, reason: 'empty stages must not delete native sleep');
+    });
 
-    test(
-      'an IMPORTED-shaped day (sleep window, no series at all) is a no-op, '
-      'not a failure — this is the case that never exported',
-      () async {
-        const channel = MethodChannel('openstrap/test_health_connect_imported');
-        var calls = 0;
+    test('an IMPORTED-shaped day (sleep window, no series at all) is a no-op, '
+        'not a failure — this is the case that never exported', () async {
+      const channel = MethodChannel('openstrap/test_health_connect_imported');
+      var calls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            calls++;
+            return true;
+          });
+      addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(channel, (call) async {
-              calls++;
-              return true;
-            });
-        addTearDown(() {
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              .setMockMethodCallHandler(channel, null);
-        });
-        final exporter = HealthConnectSleepSessionExporter(
-          writer: MethodChannelHealthConnectSleepSessionWriter(
-            channel: channel,
-          ),
-        );
-        // A CSV import gives a window but no per-second substrate to stage
-        // from, so `series` is absent entirely rather than merely empty.
-        final bundle = _overnightBundle();
-        bundle.remove('series');
+            .setMockMethodCallHandler(channel, null);
+      });
+      final exporter = HealthConnectSleepSessionExporter(
+        writer: MethodChannelHealthConnectSleepSessionWriter(channel: channel),
+      );
+      // A CSV import gives a window but no per-second substrate to stage
+      // from, so `series` is absent entirely rather than merely empty.
+      final bundle = _overnightBundle();
+      bundle.remove('series');
 
-        expect(await exporter.replace(bundle), isTrue);
-        expect(calls, 0);
-      },
-    );
+      expect(await exporter.replace(bundle), isTrue);
+      expect(calls, 0);
+    });
 
     test(
       'a day with NO sleep window and a day with a window but no stages agree '
@@ -781,25 +824,30 @@ void main() {
       expect(stored['health_export_through'], '2026-08-05');
     });
 
-    test('the sleep-writer epoch never replays Health Connect bundles',
-        () async {
-      final stored = <String, String>{
-        'health_export_through': '2026-08-01',
-        'health_export_retry_state': '{"2026-08-02":1}',
-      };
+    test(
+      'the sleep-writer epoch never replays Health Connect bundles',
+      () async {
+        final stored = <String, String>{
+          'health_export_through': '2026-08-01',
+          'health_export_retry_state': '{"2026-08-02":1}',
+        };
 
-      await ensureHealthSleepExportEpoch(
-        getCursor: (name) async => stored[name],
-        setCursor: (name, value) async {
-          stored[name] = value;
-        },
-        isApplePlatform: false,
-      );
-      expect(stored['health_export_through'], '2026-08-01');
-      expect(stored['health_export_retry_state'], '{"2026-08-02":1}');
-      expect(stored.containsKey(kHealthSleepExportEpochCursor), isFalse,
-          reason: 'nothing about the HC writer changed — no replay, no bump');
-    });
+        await ensureHealthSleepExportEpoch(
+          getCursor: (name) async => stored[name],
+          setCursor: (name, value) async {
+            stored[name] = value;
+          },
+          isApplePlatform: false,
+        );
+        expect(stored['health_export_through'], '2026-08-01');
+        expect(stored['health_export_retry_state'], '{"2026-08-02":1}');
+        expect(
+          stored.containsKey(kHealthSleepExportEpochCursor),
+          isFalse,
+          reason: 'nothing about the HC writer changed — no replay, no bump',
+        );
+      },
+    );
 
     test('Apple replace sends in-bed even when stages are empty', () async {
       const channel = MethodChannel('openstrap/test_healthkit_sleep');

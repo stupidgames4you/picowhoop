@@ -130,7 +130,7 @@ enum ConfigBridge {
     channel.setMethodCallHandler { call, result in
       switch call.method {
       case "appGroupIdentifier":
-        result(Bundle.main.object(forInfoDictionaryKey: "OpenStrapAppGroupIdentifier") as? String ?? "")
+        result(OpenStrapShared.appGroup)
       case "syncWatch":
         // Dart calls this right after writing the widget snapshot; mirror it to
         // the paired Apple Watch. Best-effort, never fails the Dart caller.

@@ -38,7 +38,9 @@ import '../data/journal_fields.dart' show formatMinuteOfDay;
 import '../models/metric.dart';
 import 'charts.dart';
 import 'scroll_hint.dart';
+import 'ledger_style.dart';
 import 'theme.dart';
+import 'today_shell.dart';
 
 /// ── PRESSABLE ── the only gesture primitive in lib/ui2 ────────────────────
 ///
@@ -194,7 +196,7 @@ class Scrubber extends StatelessWidget {
   }
 }
 
-/// The base card surface. Elevation, not outline.
+/// The base card surface. Elevation, not outline — flat hairline in Ledger shell.
 class Surface extends StatelessWidget {
   final Widget child;
   final EdgeInsets pad;
@@ -216,6 +218,7 @@ class Surface extends StatelessWidget {
   @override
   Widget build(BuildContext c) {
     final p = P.of(c);
+    final ledger = TodayShellPrefs.usesLedgerChrome;
     return Pressable(
       onTap: onTap,
       semanticLabel: semanticLabel,
@@ -224,8 +227,9 @@ class Surface extends StatelessWidget {
         padding: pad,
         decoration: BoxDecoration(
           color: color ?? p.card,
-          borderRadius: R.rLg,
-          boxShadow: p.el(elevation),
+          borderRadius: ledger ? R.rMd : R.rLg,
+          border: ledger ? Border.all(color: p.line, width: 1) : null,
+          boxShadow: ledger ? null : p.el(elevation),
         ),
         child: child,
       ),
@@ -251,6 +255,7 @@ class Section extends StatelessWidget {
   @override
   Widget build(BuildContext c) {
     final p = P.of(c);
+    final ledger = TodayShellPrefs.usesLedgerChrome;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -269,7 +274,10 @@ class Section extends StatelessWidget {
               Flexible(
                 child: Text(
                   title,
-                  style: F.head.copyWith(color: p.ink),
+                  style: (ledger
+                          ? LedgerF.sectionTitle(F.head)
+                          : F.head)
+                      .copyWith(color: p.ink),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),

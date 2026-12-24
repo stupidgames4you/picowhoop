@@ -13,12 +13,15 @@ import Foundation
 
 enum OpenStrapShared {
   static var appGroup: String {
-    Bundle.main.object(forInfoDictionaryKey: "OpenStrapAppGroupIdentifier") as? String
+    let configured = Bundle.main.object(forInfoDictionaryKey: "OpenStrapAppGroupIdentifier") as? String
       // Same fallback as AppGroup.swift and WidgetService.fallbackAppGroupId:
       // the build-configured default (ios/Config/Signing.defaults.xcconfig).
       // Three different fallbacks for one group meant that if Info.plist ever
       // went missing, Siri and the widget would read different suites.
       ?? "group.com.example.openstrap"
+    // SideStore renames the group when it re-signs; see AppGroup.swift.
+    let provisioned = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] ?? []
+    return provisioned.first { $0 == configured || $0.hasPrefix(configured + ".") } ?? configured
   }
 
   static func defaults() -> UserDefaults? { UserDefaults(suiteName: appGroup) }
@@ -135,6 +138,25 @@ struct StartBreathingIntent: AppIntent {
   }
 }
 
+/// A real manual sync entry point for Shortcuts. App Intents run in the
+/// extension process, while the Flutter BLE/HealthKit pipeline lives in the
+/// main app process, so this durable App-Group latch is the hand-off. Dart
+/// clears it and reports the actual connection/download/processing/export
+/// result in the app; claiming that a sync already completed here would be a
+/// lie.
+@available(iOS 16.0, *)
+struct SyncPicoWhoopIntent: AppIntent {
+  static var title: LocalizedStringResource = "Sync PicoWhoop"
+  static var description = IntentDescription(
+    "Reconnect PicoWhoop, download new band data, and update Apple Health.")
+  static var openAppWhenRun = true
+
+  func perform() async throws -> some IntentResult & ProvidesDialog {
+    OpenStrapShared.defaults()?.set(true, forKey: "pending_sync")
+    return .result(dialog: "Opening PicoWhoop and starting a band sync.")
+  }
+}
+
 // MARK: - Shortcuts provider (zero-setup Siri phrases)
 
 @available(iOS 16.0, *)
@@ -179,5 +201,15 @@ struct OpenStrapShortcuts: AppShortcutsProvider {
       ],
       shortTitle: "Breathe",
       systemImageName: "wind")
+
+    AppShortcut(
+      intent: SyncPicoWhoopIntent(),
+      phrases: [
+        "Sync \(.applicationName)",
+        "Sync PicoWhoop",
+        "Update my PicoWhoop data",
+      ],
+      shortTitle: "Sync PicoWhoop",
+      systemImageName: "arrow.triangle.2.circlepath")
   }
 }

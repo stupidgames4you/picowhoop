@@ -360,9 +360,11 @@ void main() {
     expect(live['trace_samples'], 600);
     expect(live['trace_coverage_pct'], 100);
 
-    // The band's 1 Hz window ages out — which is what used to blank the whole
-    // chart half of this screen on day four, permanently.
-    await LocalDb.pruneDecodedBeforeRecTs(e + 100000);
+    // An older install already deleted this window (raw used to be pruned after
+    // three days), so the frozen trace is all that is left.
+    final db = await LocalDb.instance;
+    await db.delete('decoded_onehz', where: 'rec_ts < ?', whereArgs: [e + 100000]);
+    await db.delete('decoded_rr', where: 'rec_ts < ?', whereArgs: [e + 100000]);
     expect(await LocalDb.hrSamplesInRange(s, e), isEmpty);
 
     final frozen = await repo.getWorkout('w-frozen');

@@ -9,6 +9,7 @@
 // If a screen is somehow built before [ensureLoaded] completes, reads fall back
 // to the provided default — never throws, never blocks.
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 class Prefs {
@@ -23,6 +24,10 @@ class Prefs {
       _sp ??= await SharedPreferences.getInstance();
     } catch (_) {/* reads fall back to defaults */}
   }
+
+  /// Drop the cached instance so the next [ensureLoaded] sees fresh mock values.
+  @visibleForTesting
+  static void debugReset() => _sp = null;
 
   /// Whether storage is actually available, i.e. whether a `getX` default is
   /// "the key is unset" or "we cannot see what you chose".

@@ -3,8 +3,6 @@
 //  1. decoded_rr REC_TS KEY — a post-reboot rec_ts collision (two counters, one
 //     second) keeps exactly the winner's beats; the write path DELETEs the
 //     second's beats before reinserting, so a shrinking beat count strands none.
-//  2. prune BY REC_TS — pruneDecodedBeforeRecTs deletes decoded_rr by its rec_ts
-//     key (no counter subquery, no orphan sweep) and keeps recent beats.
 //  3. importFromDbFile FINALIZED protection — a foreign export never overwrites
 //     a locally-finalized (day_id, algo_version) day_result row; non-finalized
 //     rows keep the merge-REPLACE behavior.
@@ -139,34 +137,6 @@ void main() {
     // your data starts".
     final (_, hi) = await LocalDb.firstAndLastRecordTs();
     expect(hi, isNot(ts + 1));
-  });
-
-  test('prune deletes decoded_rr by rec_ts, keeps recent beats', () async {
-    const oldTs = 1700000000; // strictly before the cutoff below
-    final db = await LocalDb.instance;
-    // An old beat (its owning row absent — e.g. a leftover) is still deleted by
-    // the plain rec_ts-range prune; no counter subquery, no orphan sweep needed.
-    await db.insert('decoded_rr', {
-      'ts_ms': oldTs * 1000,
-      'rec_ts': oldTs,
-      'beat_index': 0,
-      'rr_ts_ms': oldTs * 1000,
-      'rr_ms': 850,
-    });
-    // A live (post-cutoff) substrate row + beat that must SURVIVE the prune.
-    const keepTs = 1780000500;
-    await LocalDb.insertRecord(_raw(keepTs, 7), _sample(keepTs, 7, [700]));
-
-    final deleted = await LocalDb.pruneDecodedBeforeRecTs(oldTs + 1000);
-
-    final old = await db.query('decoded_rr', where: 'rec_ts = ?', whereArgs: [oldTs]);
-    expect(old, isEmpty, reason: 'the pruned window\'s beats must be deleted');
-    final kept = await db.query('decoded_rr', where: 'rec_ts = ?', whereArgs: [keepTs]);
-    expect(kept.length, 1);
-    // used to always come back 0 even when rows genuinely got pruned - none
-    // of the txn.delete() counts were ever added up.
-    expect(deleted, greaterThan(0),
-        reason: 'the returned count must reflect the rows actually deleted');
   });
 
   test('dayResultIds excludes skipped days - a failed derivation must not look "done" to the pruning guard', () async {

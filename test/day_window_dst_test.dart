@@ -13,6 +13,9 @@
 // cache a zone), so this genuinely re-homes the local calendar. POSIX only —
 // the test self-skips on Windows.
 
+@TestOn('!windows')
+library;
+
 import 'dart:ffi';
 import 'dart:io';
 

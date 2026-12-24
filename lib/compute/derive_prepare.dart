@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
@@ -356,6 +357,22 @@ Substrate substrateFromDecodedPage(
   List<Map<String, dynamic>> rrRows,
 ) => (_PrepareAccumulator()..addDecodedPage(frames, rrRows)).buildSubstrate();
 
+/// Same page feed as [derivationPrepareWorker], on the calling isolate. Web
+/// targets cannot spawn that worker ([Isolate.spawn] is unsupported in the
+/// browser), so [_loadSubstrateRange] accumulates here instead.
+class DecodedSubstrateBuilder {
+  final _PrepareAccumulator _acc = _PrepareAccumulator();
+
+  void addPage(
+    List<Map<String, dynamic>> frames,
+    List<Map<String, dynamic>> rr,
+  ) {
+    _acc.addDecodedPage(frames, rr);
+  }
+
+  Substrate build() => _acc.buildSubstrate();
+}
+
 @visibleForTesting
 PreparedDerivationPayload prepareDerivationPayload(
   Substrate sub, {
@@ -680,9 +697,18 @@ class _PrepareAccumulator {
         // out of the time base. COALESCE, never fabricate — the column is NULL
         // for every row banked before it existed and for any source with no
         // sub-second, and there the staircase is still the honest best answer.
-        rrTsMs.add(_num(beat['beat_ts_ms'])?.toDouble() ??
+        //
+        // NEVER BACKWARDS. A record's beats are laid back from its own end, so
+        // the first beat of one record can land a few ms before the last beat of
+        // the previous one (267 times in 43,849 real beats, median 43 ms). The
+        // stager binary-searches this axis: out of order it silently gathers the
+        // wrong beats in a release build and refuses the night in a debug one.
+        // Held at the previous beat rather than sorted: the band's beat ORDER is
+        // right, and sorting would pair intervals that were never neighbours.
+        final at = _num(beat['beat_ts_ms'])?.toDouble() ??
             _num(beat['rr_ts_ms'])?.toDouble() ??
-            recTs * 1000.0);
+            recTs * 1000.0;
+        rrTsMs.add(rrTsMs.isEmpty ? at : math.max(at, rrTsMs.last));
         rrMs.add(rr);
       }
     }

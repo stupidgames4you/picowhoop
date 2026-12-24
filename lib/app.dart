@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
@@ -37,6 +38,12 @@ import 'ui2/screens/wellness_screen.dart';
 import 'ui2/screens/workout_screen.dart';
 import 'ui2/ui2.dart';
 
+/// Browser fragments from an old Flutter preview (for example
+/// `#ProfileHome`) are not app routes. The app has one gate which restores its
+/// own state, so every web launch starts here instead of resolving the browser
+/// fragment as a named Flutter route.
+const String kBrowserInitialRoute = '/';
+
 class OpenStrapApp extends StatefulWidget {
   const OpenStrapApp({super.key});
   @override
@@ -55,7 +62,10 @@ class _OpenStrapAppState extends State<OpenStrapApp> with WidgetsBindingObserver
       context.read<AppState>().attachCoachConfig(context.read<CoachConfig>());
 
       final app = context.read<AppState>();
-      if (app.isPaired) app.openSession();
+      // Chrome's selected BluetoothDevice is page-scoped. A saved id cannot
+      // reconnect after a reload, so the web shell waits for its one explicit
+      // chooser action instead of immediately attempting a doomed connection.
+      if (!kIsWeb && app.isPaired) app.openSession();
     });
   }
 
@@ -110,7 +120,7 @@ class _OpenStrapAppState extends State<OpenStrapApp> with WidgetsBindingObserver
       // repository read) and it is what stops a week-old readiness sitting on
       // a lock screen looking current.
       unawaited(WidgetService.refresh(app.repo));
-      if (app.isPaired) app.openSession();
+      if (!kIsWeb && app.isPaired) app.openSession();
     } else if (state == AppLifecycleState.paused) {
       // Backgrounded: hand the band to the iOS restore path so it can wake-and-drain
       // in the background (no-op on Android, where the foreground service holds it).
@@ -123,8 +133,15 @@ class _OpenStrapAppState extends State<OpenStrapApp> with WidgetsBindingObserver
     final theme = context.watch<ThemeController>();
     final locale = context.watch<LocaleController>();
     return MaterialApp(
-      title: 'OpenStrap',
+      title: 'PicoWhoop',
       debugShowCheckedModeBanner: false,
+      // Edge is a single-screen app shell, not a browser-routed website.  On
+      // Flutter Web an old/debug URL such as `#ProfileHome` becomes the
+      // platform's initial named route; without this override MaterialApp
+      // tries to resolve that non-existent named route before `_Gate` can
+      // render, which looks like an app crash.  Always start at the gate. Deep
+      // links from notifications are delivered through AppState instead.
+      initialRoute: kBrowserInitialRoute,
       // The palette is the design system's, the CHOICE is still the user's.
       theme: buildTheme(Brightness.light),
       darkTheme: buildTheme(Brightness.dark),
@@ -166,9 +183,9 @@ class _OpenStrapAppState extends State<OpenStrapApp> with WidgetsBindingObserver
 /// the ones users hit exactly once and never forgive, so this is testable
 /// without a band, a database or a widget tree.
 ///
-/// [AppRoute.pairing] short-circuits before AppState ever looks at the
-/// profile, so a skipped pairing falls through to profile setup rather than
-/// straight to the shell — we still want the four numbers.
+/// Profile is editable later in Settings; it is not an admission ticket to
+/// someone's own health data. A first launch, a skipped pairing, and an
+/// incomplete profile must all reach Today without another questionnaire.
 ///
 /// [onboarded] is the difference between "has never had a band" and "has no
 /// band right now". `AppState.route` only knows the second: a user who forgets
@@ -185,7 +202,9 @@ AppRoute resolveRoute(AppRoute route,
     return AppRoute.shell;
   }
   if (r == AppRoute.pairing && pairingSkipped) r = AppRoute.profile;
-  if (r == AppRoute.profile && profileSeen) return AppRoute.shell;
+  // Personal details improve a few derived estimates, but the strap is still
+  // useful without them. Do not put this optional form in front of the app.
+  if (r == AppRoute.profile) return AppRoute.shell;
   return r;
 }
 
@@ -237,7 +256,10 @@ class _Gate extends StatelessWidget {
           AppRoute.pairing => DevicePickerScreen(
               onSkip: () => OnboardingBypass.mark(OnboardingBypass.kPairing)),
           AppRoute.profile => ProfileSetupScreen(
-              onDone: () => OnboardingBypass.mark(OnboardingBypass.kProfile)),
+              onDone: () {
+                _markOnboarded();
+                OnboardingBypass.mark(OnboardingBypass.kProfile);
+              }),
           AppRoute.shell => const _Shell(),
         };
         // Cold-start splash: covers the whole loading phase and cross-fades out
@@ -557,7 +579,11 @@ class _ShellState extends State<_Shell> {
         ShellDomain.health => const HealthScreen(),
         ShellDomain.nutrition => const NutritionScreen(),
         ShellDomain.workout => const WorkoutScreen(),
-        ShellDomain.wellness => const WellnessScreen(),
+        // Settings is intentionally the third and final front-door tab. The
+        // old Wellness tools remain available from their specific links, but
+        // personal calibration, strap controls and app preferences belong
+        // together here.
+        ShellDomain.wellness => const ProfileHome(),
       },
     );
   }

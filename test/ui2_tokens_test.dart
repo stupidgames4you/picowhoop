@@ -72,7 +72,15 @@ final _rules = <_Rule>[
     // long a network round trip gets before the button gives up on it, and
     // `Timer` has no non-`Duration` constructor to dodge this the way
     // beats.dart's wall-clock math does.
-    allow: {_tokenFile, 'lib/ui2/screens/home_screen.dart'},
+    //
+    // live_hr's `_window` is how many minutes of heart rate the chart covers
+    // and optical_capture's is a poll interval: neither moves anything.
+    allow: {
+      _tokenFile,
+      'lib/ui2/screens/home_screen.dart',
+      'lib/ui2/live_hr.dart',
+      'lib/ui2/screens/optical_capture.dart',
+    },
   ),
   _Rule(
     'raw gesture detector',
@@ -119,7 +127,7 @@ void main() {
     test('no ${rule.name} outside the token boundary', () {
       final hits = <String>[];
       for (final f in files) {
-        final rel = f.path.replaceFirst(RegExp(r'^\./'), '');
+        final rel = f.path.replaceAll(r'\', '/').replaceFirst(RegExp(r'^\./'), '');
         if (rule.allow.contains(rel)) continue;
         final lines = codeLines(f.readAsStringSync());
         for (var i = 0; i < lines.length; i++) {
@@ -290,4 +298,9 @@ const _notComponents = {
   // time picker on tap. Covered by `log_workout_test.dart`, which pumps each
   // at a real phone width against injected rows.
   'WorkoutSuggestionScreen', 'LogWorkout',
+  // Scaffold routes over AppState and the database, each with work of its own:
+  // saved calibration factors, a live raw-optical capture, a timed walk, and
+  // the sync log.
+  'CalibrationScreen', 'OpticalCaptureScreen', 'RockportTestScreen',
+  'SyncDetailsScreen',
 };

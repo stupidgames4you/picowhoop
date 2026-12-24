@@ -76,7 +76,14 @@ void main() {
     tmp = await Directory.systemTemp.createTemp('import_container_test_');
   });
   tearDown(() async {
-    if (tmp.existsSync()) await tmp.delete(recursive: true);
+    // On Windows a file still open cannot be deleted, and the archive package
+    // keeps one handle of its own after a failed decode. Leaving a temp folder
+    // behind is not a test failure.
+    try {
+      if (tmp.existsSync()) await tmp.delete(recursive: true);
+    } on FileSystemException {
+      if (!Platform.isWindows) rethrow;
+    }
   });
 
   Future<String> write(String name, List<int> bytes) async {
@@ -192,7 +199,7 @@ void main() {
       final out = await resolveImportCsvPaths([path], flavor: 'WHOOP');
       expect(out.paths, hasLength(2));
       expect(
-        out.paths.map((p) => p.split('/').last).toSet(),
+        out.paths.map((p) => p.split(RegExp(r'[/\\]')).last).toSet(),
         {'physiological_cycles.csv', 'sleeps.csv'},
       );
       expect(

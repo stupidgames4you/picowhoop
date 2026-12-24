@@ -15,7 +15,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:openstrap_protocol/openstrap_protocol.dart' as proto;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -166,6 +166,7 @@ class LocalDb {
   /// flash as we ACK, so in practice this is the only copy of those days too.
   static const _salvageTables = [
     // Hand-entered. The only copy that exists anywhere.
+    'app_setting',
     'journal',
     'journal_metric',
     'journal_field_def',
@@ -453,6 +454,7 @@ class LocalDb {
         await _createWorkoutRoute(db);
         await _createNotifFired(db);
         await _createAlarmSchedule(db);
+        await _createAppSettings(db);
         await _ensureCoachViews(db);
       },
       onUpgrade: (db, oldV, newV) async {
@@ -872,7 +874,7 @@ class LocalDb {
           // data recovery rather than a DDL step: archived records that this
           // build's decoders can now read are replayed into `decoded_onehz`.
           //
-          // Here and not on the retention path (where `thinRawArchiveBefore`
+          // Here and not on the old retention path (where the archive thinning
           // runs) for two reasons: the recovered seconds are OLDER than the
           // retention edge, so a prune-time replay would insert them and delete
           // them in the same pass; and derivation has to see them, which means
@@ -982,10 +984,16 @@ class LocalDb {
           // is what `id = ''` (kPrimaryDeviceId) means. Roles move, keys do
           // not. A no-op on a database with no device row yet.
           await _addColumnIfMissing(
-            db, 'device', 'role', "TEXT NOT NULL DEFAULT 'paired'",
+            db,
+            'device',
+            'role',
+            "TEXT NOT NULL DEFAULT 'paired'",
           );
           await _addColumnIfMissing(
-            db, 'device', 'wearing', 'INTEGER NOT NULL DEFAULT 1',
+            db,
+            'device',
+            'wearing',
+            'INTEGER NOT NULL DEFAULT 1',
           );
           // A rung must no-op on a table this ladder has not created yet
           // (the same rule _addColumnIfMissing follows above).
@@ -1019,7 +1027,9 @@ class LocalDb {
           await _rekeyByDeviceIdV51(db, 'band_events', keyTail: const ['hex']);
           await _rekeyByDeviceIdV51(db, 'events', keyTail: const ['hex']);
           await _rekeyByDeviceIdV51(
-            db, 'band_battery', keyTail: const ['ts', 'source'],
+            db,
+            'band_battery',
+            keyTail: const ['ts', 'source'],
           );
 
           // Step 6: coverage for the days the substrate still holds. Bounded,
@@ -1111,6 +1121,7 @@ class LocalDb {
     await _ensureDayResultPartialColumn(db);
     await _createNotifFired(db);
     await _createAlarmSchedule(db);
+    await _createAppSettings(db);
     // Views LAST — they depend on metric_series / day_result / baselines / sessions
     // / notifications all existing. DROP+CREATE so a shape change takes effect.
     await _ensureCoachViews(db);
@@ -1306,7 +1317,6 @@ class LocalDb {
   static Future<void> _ensureBeatTimeColumn(Database db) =>
       _addColumnIfMissing(db, 'decoded_rr', 'beat_ts_ms', 'INTEGER');
 
-
   /// v46: retire what v34 banked into `on_wrist` / `hr_valid`, and any
   /// `skin_temp_c` that is really the sensor's unavailable sentinel.
   ///
@@ -1411,6 +1421,56 @@ class LocalDb {
         updated_at INTEGER NOT NULL
       )
     ''');
+  }
+
+  // ── APP SETTINGS ──────────────────────────────────────────────────────────
+  //
+  // The small amount of person-entered configuration that shapes the app —
+  // profile, feature choices and their future migrations — belongs with the
+  // rest of the on-device ledger. SharedPreferences remains a compatibility
+  // mirror for background isolates and platform extensions, but it is not the
+  // authoritative store: clearing browser/site preferences must not erase a
+  // person's profile while their SQLite data survives.
+  //
+  // This is deliberately a JSON value, rather than one column per setting.
+  // It keeps a new scalar preference from becoming a schema migration, while
+  // still making each setting independently replaceable and deletable.
+  static Future<void> _createAppSettings(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS app_setting (
+        name TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+  }
+
+  /// Reads one locally durable app setting. A null answer means it has never
+  /// been saved (or was explicitly removed), not an empty JSON value.
+  static Future<String?> appSetting(String name) async {
+    final db = await instance;
+    final rows = await db.query(
+      'app_setting',
+      columns: const ['value_json'],
+      where: 'name = ?',
+      whereArgs: [name],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['value_json'] as String?;
+  }
+
+  /// Replaces or removes one locally durable app setting.
+  static Future<void> setAppSetting(String name, String? valueJson) async {
+    final db = await instance;
+    if (valueJson == null) {
+      await db.delete('app_setting', where: 'name = ?', whereArgs: [name]);
+      return;
+    }
+    await db.insert('app_setting', {
+      'name': name,
+      'value_json': valueJson,
+      'updated_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   // ── SLEEP OVERRIDE (manual / confirmed sleep windows) ───────────────────────
@@ -1564,16 +1624,12 @@ class LocalDb {
     required bool enabled,
   }) async {
     final db = await instance;
-    await db.insert(
-      'alarm_schedule',
-      {
-        'weekday': weekday,
-        'hour': hour,
-        'minute': minute,
-        'enabled': enabled ? 1 : 0,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await db.insert('alarm_schedule', {
+      'weekday': weekday,
+      'hour': hour,
+      'minute': minute,
+      'enabled': enabled ? 1 : 0,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   /// Wipe the whole weekly schedule — the "Cancel-all" half of disabling the
@@ -1851,14 +1907,7 @@ class LocalDb {
       '${blankAdapter ? 'adapter_id = NULL, ' : 'adapter_id = COALESCE(?, adapter_id), '}'
       'remote_id = COALESCE(?, remote_id), label = COALESCE(?, label), '
       'tier = COALESCE(?, tier), last_seen = ? WHERE id = ?',
-      [
-        if (!blankAdapter) adapterId,
-        remoteId,
-        label,
-        tier,
-        now,
-        id,
-      ],
+      [if (!blankAdapter) adapterId, remoteId, label, tier, now, id],
     );
   }
 
@@ -2087,11 +2136,7 @@ class LocalDb {
     int limit = 200,
   }) async {
     final db = await instance;
-    return db.query(
-      'imported_workout',
-      orderBy: 'start_ts DESC',
-      limit: limit,
-    );
+    return db.query('imported_workout', orderBy: 'start_ts DESC', limit: limit);
   }
 
   /// Drop one imported workout AND its route. `deleteSession` cannot do this —
@@ -2312,13 +2357,16 @@ class LocalDb {
     // A DB whose ladder has not created these must no-op rather than throw.
     for (final t in const ['decoded_onehz', 'device_coverage']) {
       final present = await db.rawQuery(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", [t],
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        [t],
       );
       if (present.isEmpty) return;
     }
     // Pre-v47 shape has no device_id; every row is the primary by definition.
     final cols = await _columnsOf(db, 'decoded_onehz');
-    final dev = cols.contains('device_id') ? 'device_id' : "'$kPrimaryDeviceId'";
+    final dev = cols.contains('device_id')
+        ? 'device_id'
+        : "'$kPrimaryDeviceId'";
 
     const kBucket = 60; // seconds — the resolver's grid
     // One interval may absorb a gap of up to this many buckets and stay open.
@@ -2382,8 +2430,9 @@ class LocalDb {
     // RR beats live in their own table, one row per beat.
     final rrCols = await _columnsOf(db, 'decoded_rr');
     if (rrCols.isNotEmpty) {
-      final rrDev =
-          rrCols.contains('device_id') ? 'device_id' : "'$kPrimaryDeviceId'";
+      final rrDev = rrCols.contains('device_id')
+          ? 'device_id'
+          : "'$kPrimaryDeviceId'";
       final rows = await db.rawQuery(
         'SELECT $rrDev AS d, rec_ts / $kBucket AS b FROM decoded_rr '
         'WHERE rec_ts > 0 GROUP BY d, b ORDER BY d ASC, b ASC',
@@ -2423,11 +2472,12 @@ class LocalDb {
     List<NeutralSample>? neutrals,
     Map<String, int>? toleranceSec,
   }) async {
-    assert(samples.length == sampleSecs.length,
-        'sampleSecs must be parallel to samples');
+    assert(
+      samples.length == sampleSecs.length,
+      'sampleSecs must be parallel to samples',
+    );
     final seen = <String, List<int>>{};
-    void observe(String signal, int sec) =>
-        (seen[signal] ??= <int>[]).add(sec);
+    void observe(String signal, int sec) => (seen[signal] ??= <int>[]).add(sec);
     for (var i = 0; i < samples.length; i++) {
       final s = samples[i];
       if (s == null) continue;
@@ -2487,10 +2537,12 @@ class LocalDb {
         orderBy: 'start_ts DESC',
         limit: 1,
       );
-      final startTs =
-          open.isEmpty ? null : (open.single['start_ts'] as num).toInt();
-      final endTs =
-          open.isEmpty ? null : (open.single['end_ts'] as num).toInt();
+      final startTs = open.isEmpty
+          ? null
+          : (open.single['start_ts'] as num).toInt();
+      final endTs = open.isEmpty
+          ? null
+          : (open.single['end_ts'] as num).toInt();
       for (var i = 0; i < spans.length; i++) {
         final (firstSec, lastSec) = spans[i];
         // EXTEND ONLY A SPAN THAT STARTS AT OR AFTER THE OPEN INTERVAL and is
@@ -2518,16 +2570,12 @@ class LocalDb {
             );
           }
         } else {
-          await txn.insert(
-            'device_coverage',
-            {
-              'device_id': deviceId,
-              'signal': signal,
-              'start_ts': firstSec,
-              'end_ts': lastSec,
-            },
-            conflictAlgorithm: ConflictAlgorithm.ignore,
-          );
+          await txn.insert('device_coverage', {
+            'device_id': deviceId,
+            'signal': signal,
+            'start_ts': firstSec,
+            'end_ts': lastSec,
+          }, conflictAlgorithm: ConflictAlgorithm.ignore);
         }
       }
     }
@@ -2775,14 +2823,13 @@ class LocalDb {
     int loSec,
     int hiSec, {
     required String deviceId,
-  }) =>
-      _toggleSpans(
-        loSec,
-        hiSec,
-        onId: proto.EventId.wristOn,
-        offId: proto.EventId.wristOff,
-        deviceId: deviceId,
-      );
+  }) => _toggleSpans(
+    loSec,
+    hiSec,
+    onId: proto.EventId.wristOn,
+    offId: proto.EventId.wristOff,
+    deviceId: deviceId,
+  );
 
   /// Spans ([startSec, endSec]) in [loSec, hiSec) during which the band was on
   /// the charger — off-wrist by definition, and motionless.
@@ -2790,14 +2837,13 @@ class LocalDb {
     int loSec,
     int hiSec, {
     required String deviceId,
-  }) =>
-      _toggleSpans(
-        loSec,
-        hiSec,
-        onId: proto.EventId.chargingOff,
-        offId: proto.EventId.chargingOn,
-        deviceId: deviceId,
-      );
+  }) => _toggleSpans(
+    loSec,
+    hiSec,
+    onId: proto.EventId.chargingOff,
+    offId: proto.EventId.chargingOn,
+    deviceId: deviceId,
+  );
 
   /// Build "state active" spans from a pair of toggle events, clipped to
   /// [loSec, hiSec). [offId] opens a span; [onId] closes it.
@@ -2998,6 +3044,7 @@ class LocalDb {
     String? trimToken,
     Map<String, String>? extraCursors,
     List<ArchiveRecord>? archives,
+
     /// Rows from a band with no framed record to decode — a notify sensor's
     /// beats, a ring's stamped temperature. Queued into the SAME transaction
     /// as [raws], so a source with no flash still gets the one durable write
@@ -3013,19 +3060,20 @@ class LocalDb {
     // the host supplies it; a signal absent from the map defaults to
     // 2*kBucket (120s) inside [_extendCoverageVia].
     Map<String, int>? coverageToleranceSec,
-  }) =>
-      _withCommitGate(() => _commitSyncBatchLocked(
-            raws,
-            samples,
-            trimToken: trimToken,
-            extraCursors: extraCursors,
-            archives: archives,
-            neutrals: neutrals,
-            onCheckpoint: onCheckpoint,
-            deviceFamily: deviceFamily,
-            deviceId: deviceId,
-            coverageToleranceSec: coverageToleranceSec,
-          ));
+  }) => _withCommitGate(
+    () => _commitSyncBatchLocked(
+      raws,
+      samples,
+      trimToken: trimToken,
+      extraCursors: extraCursors,
+      archives: archives,
+      neutrals: neutrals,
+      onCheckpoint: onCheckpoint,
+      deviceFamily: deviceFamily,
+      deviceId: deviceId,
+      coverageToleranceSec: coverageToleranceSec,
+    ),
+  );
 
   static Future<void> _commitSyncBatchLocked(
     List<RawRecord> raws,
@@ -3244,8 +3292,11 @@ class LocalDb {
         await setCursor(kCounter, '$maxCounter', txn: txn);
         await setCursor(kRecTs, '$maxRecTs', txn: txn);
         if (trimToken != null) {
-          await setCursor(cursorKeyFor('strap_trim', deviceId), trimToken,
-              txn: txn);
+          await setCursor(
+            cursorKeyFor('strap_trim', deviceId),
+            trimToken,
+            txn: txn,
+          );
         }
         if (extraCursors != null) {
           for (final e in extraCursors.entries) {
@@ -4794,12 +4845,14 @@ class LocalDb {
     List<String> prepend = const [],
     List<String>? primaryKey,
   }) {
-    final own = [
-      for (final c in info)
-        if ((((c['pk'] as num?)?.toInt()) ?? 0) > 0) c,
-    ]..sort(
-        (a, b) => ((a['pk'] as num).toInt()).compareTo((b['pk'] as num).toInt()),
-      );
+    final own =
+        [
+          for (final c in info)
+            if ((((c['pk'] as num?)?.toInt()) ?? 0) > 0) c,
+        ]..sort(
+          (a, b) =>
+              ((a['pk'] as num).toInt()).compareTo((b['pk'] as num).toInt()),
+        );
     final key = primaryKey ?? [for (final c in own) c['name'] as String];
     final inline = key.length == 1 ? key.first : null;
     final defs = <String>[...prepend];
@@ -4872,14 +4925,7 @@ class LocalDb {
     final tmp = '_${table}_v47';
     await db.execute('DROP TABLE IF EXISTS $tmp');
     await db.execute(
-      'CREATE TABLE $tmp (${_rebuildDdlBody(
-        info,
-        prepend: const [
-          "device_id TEXT NOT NULL DEFAULT ''",
-          'ts_ms INTEGER NOT NULL DEFAULT 0',
-        ],
-        primaryKey: ['device_id', 'ts_ms', ...keyTail],
-      )})',
+      'CREATE TABLE $tmp (${_rebuildDdlBody(info, prepend: const ["device_id TEXT NOT NULL DEFAULT ''", 'ts_ms INTEGER NOT NULL DEFAULT 0'], primaryKey: ['device_id', 'ts_ms', ...keyTail])})',
     );
     final cols = names.join(', ');
     // COALESCE because a declared PRIMARY KEY on a legacy rowid table does NOT
@@ -4931,11 +4977,7 @@ class LocalDb {
     final tmp = '_${table}_v51';
     await db.execute('DROP TABLE IF EXISTS $tmp');
     await db.execute(
-      'CREATE TABLE $tmp (${_rebuildDdlBody(
-        info,
-        prepend: ["device_id TEXT NOT NULL DEFAULT '$kPrimaryDeviceId'"],
-        primaryKey: ['device_id', ...keyTail],
-      )})',
+      'CREATE TABLE $tmp (${_rebuildDdlBody(info, prepend: ["device_id TEXT NOT NULL DEFAULT '$kPrimaryDeviceId'"], primaryKey: ['device_id', ...keyTail])})',
     );
     final cols = names.join(', ');
     await db.execute(
@@ -5467,7 +5509,6 @@ class LocalDb {
     return (rawRecTs != null && rawRecTs > 0) ? rawRecTs : decoded.tsEpoch;
   }
 
-
   /// Replaces this second's RR beats. Returns the ops queued.
   ///
   /// Clear the second before reinserting so a SHRINKING beat count can't strand
@@ -5557,22 +5598,18 @@ class LocalDb {
     required String deviceId,
   }) {
     final recTs = n.tsEpoch;
-    batch.insert(
-      'decoded_onehz',
-      {
-        'device_id': deviceId,
-        'ts_ms': recTs * 1000,
-        'rec_ts': recTs,
-        'counter': 0,
-        // Absent is NULL, never zeroed — same rule _queueDecodedOneHz
-        // follows for hr/accel/optical.
-        'hr': n.hr,
-        'skin_temp_c': n.skinTempC,
-        'device_family': deviceFamily,
-        'source': deviceFamily,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    batch.insert('decoded_onehz', {
+      'device_id': deviceId,
+      'ts_ms': recTs * 1000,
+      'rec_ts': recTs,
+      'counter': 0,
+      // Absent is NULL, never zeroed — same rule _queueDecodedOneHz
+      // follows for hr/accel/optical.
+      'hr': n.hr,
+      'skin_temp_c': n.skinTempC,
+      'device_family': deviceFamily,
+      'source': deviceFamily,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
     var ops = 1;
     // SCOPED TO THE WRITING DEVICE. Clear the second before reinserting so a
     // shrinking beat count can't strand stale high-index beats — same
@@ -5586,20 +5623,16 @@ class LocalDb {
     for (var i = 0; i < n.rrMs.length; i++) {
       final rr = n.rrMs[i];
       if (rr <= 0) continue;
-      batch.insert(
-        'decoded_rr',
-        {
-          'device_id': deviceId,
-          'ts_ms': recTs * 1000,
-          'rec_ts': recTs,
-          'beat_index': i,
-          'rr_ts_ms': recTs * 1000,
-          'rr_ms': rr,
-          'device_family': deviceFamily,
-          'source': deviceFamily,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
+      batch.insert('decoded_rr', {
+        'device_id': deviceId,
+        'ts_ms': recTs * 1000,
+        'rec_ts': recTs,
+        'beat_index': i,
+        'rr_ts_ms': recTs * 1000,
+        'rr_ms': rr,
+        'device_family': deviceFamily,
+        'source': deviceFamily,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
       ops++;
     }
     return ops;
@@ -5830,7 +5863,9 @@ class LocalDb {
   /// retention edge anyway, so the cap is a backstop and not the normal case.
   /// INSERT OR IGNORE, so it can never overwrite a row the live writer already
   /// wrote.
-  static Future<void> _backfillBandBatteryFromEvents(DatabaseExecutor db) async {
+  static Future<void> _backfillBandBatteryFromEvents(
+    DatabaseExecutor db,
+  ) async {
     // A DB whose ladder has not created these yet (or is mid-ladder) must
     // NO-OP rather than throw. `redriveArchivedRecords` guards the same way and
     // for the same reason: a throw in here rolls the WHOLE upgrade back and
@@ -5878,10 +5913,8 @@ class LocalDb {
   }
 
   /// Durable archive for historical records we received but could not decode
-  /// (unknown/unsupported version). Thinned to a stated SAMPLE RATE behind the
-  /// retention edge and otherwise kept forever — the point is that a future
-  /// firmware's records survive until we understand the format, and a sample is
-  /// what a decode needs. See [thinRawArchiveBefore] for the numbers. Keyed by
+  /// (unknown/unsupported version). Kept WHOLE and forever: a future firmware's
+  /// records have to survive until we understand the format. Keyed by
   /// frame `hex` (content identity), like `events`/`band_events` — NOT by
   /// `counter`. The strap resets its record counter to ~0 on every reboot, so
   /// two DISTINCT undecodable frames from different boots can collide on a
@@ -5953,11 +5986,10 @@ class LocalDb {
         'captured_at': capturedAt,
       }, conflictAlgorithm: ConflictAlgorithm.ignore);
       if (battery != null) {
-        await db.insert(
-          'band_battery',
-          {'device_id': deviceId, ...battery},
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
+        await db.insert('band_battery', {
+          'device_id': deviceId,
+          ...battery,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
     }, bestEffort: true);
   }
@@ -6266,15 +6298,19 @@ class LocalDb {
     // the oldV<44 ladder step, where `decoded_onehz` is still keyed by rec_ts
     // alone and naming `device_id` would throw inside onUpgrade (quarantining
     // the database), and from the app/tests on a re-keyed table. One PRAGMA.
-    final preDeviceKey =
-        !(await _columnsOf(db, 'decoded_onehz')).contains('device_id');
+    final preDeviceKey = !(await _columnsOf(
+      db,
+      'decoded_onehz',
+    )).contains('device_id');
 
     // Same self-detection as `preDeviceKey` above, for `raw_archive`'s own
     // rekey (v51): this function runs from the oldV<44 rung too, i.e. BEFORE
     // the v51 rekey, so at that point `raw_archive` is still hex-keyed and the
     // row-value comparison below must fall back to comparing `hex` alone.
-    final preArchiveDeviceKey =
-        !(await _columnsOf(db, 'raw_archive')).contains('device_id');
+    final preArchiveDeviceKey = !(await _columnsOf(
+      db,
+      'raw_archive',
+    )).contains('device_id');
 
     final marks = List.filled(redrivableArchiveReasons.length, '?').join(',');
     // Paged on (hex, device_id) — a stable, total order that needs no extra
@@ -6310,8 +6346,9 @@ class LocalDb {
       // one another.
       final byDeviceRecTs = <(String, int), (RawRecord, Sample)>{};
       for (final r in rows) {
-        final deviceId =
-            preArchiveDeviceKey ? kPrimaryDeviceId : r['device_id'] as String;
+        final deviceId = preArchiveDeviceKey
+            ? kPrimaryDeviceId
+            : r['device_id'] as String;
         final raw = RawRecord(
           counter: (r['counter'] as num?)?.toInt() ?? 0,
           packetType: (r['packet_type'] as num?)?.toInt() ?? 0,
@@ -6393,62 +6430,6 @@ class LocalDb {
       }
       if (queued > 0) await batch.commit(noResult: true);
     }
-  }
-
-  /// One in this many `undecodable_rec_v20` frames is kept behind the retention
-  /// edge. A STATED RATE, not a byte budget, so what survives is auditable: a
-  /// future decode gets 1 record a minute of whatever the band was banking,
-  /// which is a sample, not a recording.
-  ///
-  /// Sampled on `counter`, which resets to ~0 on a band reboot — that makes the
-  /// sample slightly uneven across reboots and does not matter at all; what it
-  /// buys is a rule you can re-run and get the same rows back.
-  static const int rawArchiveKeepEvery = 60;
-
-  /// The one `reason` this thinning applies to, and the reason it exists.
-  ///
-  /// MEASURED on the real MG export: `undecodable_rec_v20` is 115,672 rows of
-  /// 4,256-char hex = 492 MB of the 538 MB `raw_archive` holds, banked in 11
-  /// days. That is ~45 MB/day, ~16 GB/year, and `auto_backup.dart` gzips the
-  /// whole database on a schedule. Nothing else in the table is close: v26 is
-  /// 25,804 rows for 3.9 MB and gen4's v25 is 28,395 rows for 4.3 MB — both
-  /// 152-char frames, and v25 is a channel we have since identified, so
-  /// thinning either would cost real evidence and save nothing. One `reason`,
-  /// one WHERE clause. A future format that turns out to be this big gets its
-  /// own line here, by name — the diagnostics already break the table down by
-  /// reason, so it shows up before it hurts.
-  static const String _thinnedArchiveReason = 'undecodable_rec_v20';
-
-  /// Thin the undecodable archive: drop all but 1-in-[rawArchiveKeepEvery]
-  /// `undecodable_rec_v20` frames captured before [beforeMs]. Returns the rows
-  /// deleted.
-  ///
-  /// Gated on `captured_at` and NOT `rec_ts`: `rec_ts` is NULL for every row in
-  /// this table on all three real exports (142,511 of 142,511), which is not an
-  /// accident — we archive a frame precisely BECAUSE we could not decode it, so
-  /// we never learned its record time. When we received it is the only time we
-  /// have.
-  ///
-  /// Called only from [pruneDecodedBeforeRecTs], so full-rate frames live
-  /// exactly as long as the 1 Hz substrate they arrived with, and the sample
-  /// lives forever.
-  static Future<int> thinRawArchiveBefore(int beforeMs) async {
-    final db = await instance;
-    return db.transaction((txn) => _thinRawArchiveVia(txn, beforeMs));
-  }
-
-  static Future<int> _thinRawArchiveVia(
-    DatabaseExecutor txn,
-    int beforeMs,
-  ) async {
-    return txn.delete(
-      'raw_archive',
-      // `counter` is NOT NULL in practice but the column is nullable, and
-      // `NULL % 60` is NULL — so a counter-less row would never match and would
-      // be kept. Keeping an unsampleable frame is the safe direction.
-      where: 'reason = ? AND captured_at < ? AND counter % ? != 0',
-      whereArgs: [_thinnedArchiveReason, beforeMs, rawArchiveKeepEvery],
-    );
   }
 
   /// How many undecodable records we've archived, and by reason — for the sync
@@ -6982,7 +6963,11 @@ class LocalDb {
     final db = await instance;
     final name = signal.name;
     await db.transaction((txn) async {
-      await txn.delete('signal_priority', where: 'signal = ?', whereArgs: [name]);
+      await txn.delete(
+        'signal_priority',
+        where: 'signal = ?',
+        whereArgs: [name],
+      );
       for (var i = 0; i < order.length; i++) {
         await txn.insert('signal_priority', {
           'signal': name,
@@ -7026,7 +7011,10 @@ class LocalDb {
   /// Sparse: an absent signal falls through to `rankSources()` (§4.5's ladder).
   static Future<Map<String, List<String>>> signalPriorities() async {
     final db = await instance;
-    final rows = await db.query('signal_priority', orderBy: 'signal ASC, rank ASC, device_id ASC');
+    final rows = await db.query(
+      'signal_priority',
+      orderBy: 'signal ASC, rank ASC, device_id ASC',
+    );
     final out = <String, List<String>>{};
     for (final r in rows) {
       (out[r['signal'] as String] ??= []).add(r['device_id'] as String);
@@ -7272,6 +7260,57 @@ class LocalDb {
     return rows.isEmpty ? null : rows.first;
   }
 
+  /// Calendar days with decoded 1 Hz substrate (local labels).
+  static Future<int> countDecodedCalendarDays() async =>
+      (await decodedRecTsMaxByDay()).length;
+
+  /// Local days that hold decoded data but have NO result row — scored, partial
+  /// or skipped — at [algoVersion] or later. A skipped day is an answer (it was
+  /// examined and could not be scored), so it is not outstanding work.
+  static Future<Set<String>> unscoredDecodedDays(int algoVersion) async {
+    final days = (await decodedRecTsMaxByDay()).keys.toSet();
+    if (days.isEmpty) return days;
+    final db = await instance;
+    final rows = await db.query(
+      'day_result',
+      distinct: true,
+      columns: ['day_id'],
+      where: 'algo_version >= ?',
+      whereArgs: [algoVersion],
+    );
+    return days..removeAll([for (final r in rows) r['day_id'] as String]);
+  }
+
+  /// `{day_id -> computed_at}` for days whose result at [algoVersion] exists
+  /// but is partial or skipped.
+  static Future<Map<String, int>> incompleteDayComputedAt(
+    int algoVersion,
+  ) async {
+    final db = await instance;
+    final rows = await db.query(
+      'day_result',
+      columns: ['day_id', 'computed_at'],
+      where: 'algo_version = ? AND (partial = 1 OR skipped = 1)',
+      whereArgs: [algoVersion],
+    );
+    return {
+      for (final r in rows)
+        r['day_id'] as String: (r['computed_at'] as num).toInt(),
+    };
+  }
+
+  /// Distinct calendar days with a non-skipped derived row at the served algo
+  /// ceiling — used to tell Home "scores exist on disk" vs first-run empty.
+  static Future<int> countDerivedDays() async {
+    final db = await instance;
+    final rows = await db.rawQuery(
+      'SELECT COUNT(DISTINCT r.day_id) AS n FROM day_result r '
+      '$_servedDayJoin '
+      'WHERE r.skipped = 0',
+    );
+    return (rows.first['n'] as num?)?.toInt() ?? 0;
+  }
+
   /// The N most recent days (newest day_id first), each at its LATEST version.
   static Future<List<Map<String, dynamic>>> recentDayResults(int limit) async {
     final db = await instance;
@@ -7469,6 +7508,10 @@ class LocalDb {
   }
 
   static Future<int> databaseFileBytes() async {
+    // The web database lives in IndexedDB, not at a filesystem path. Asking
+    // path_provider for that path reaches dart:io's Platform API and crashes
+    // the Settings tab in Chrome. Storage size is simply unavailable there.
+    if (kIsWeb) return 0;
     final dir = await getDatabasesPath();
     final path = p.join(dir, dbName);
     final f = File(path);
@@ -8138,6 +8181,7 @@ class LocalDb {
       // banked. They were also simply MISSING here until now — nutrition,
       // medication, strength sets, symptoms and routes did not survive a
       // backup/restore round trip at all, the same omission `wipeAll` documents.
+      'app_setting',
       'journal',
       'journal_metric',
       'journal_field_def',
@@ -8630,6 +8674,7 @@ class LocalDb {
     }
 
     final requiredTables = <String>[
+      'app_setting',
       'samples',
       'decoded_onehz',
       'decoded_rr',
@@ -8813,17 +8858,13 @@ class LocalDb {
   /// Count non-null series points for each requested metric key.
   static Future<Map<String, int>> metricSeriesCounts(List<String> keys) async {
     if (keys.isEmpty) return const {};
-    final db = await instance;
     final out = <String, int>{};
     for (final key in keys) {
-      out[key] =
-          Sqflite.firstIntValue(
-            await db.rawQuery(
-              'SELECT COUNT(*) FROM metric_series WHERE key = ? AND value IS NOT NULL',
-              [key],
-            ),
-          ) ??
-          0;
+      // Use the same resilient read as the charts. Otherwise the catalogue
+      // could say a metric has no history while its detail chart recovers the
+      // saved daily values, which is still two conflicting answers about the
+      // same disk state.
+      out[key] = (await metricSeries(key)).length;
     }
     return out;
   }
@@ -8845,14 +8886,19 @@ class LocalDb {
   /// Single metric_series value for one (date, key), or null.
   static Future<double?> metricValueOn(String date, String key) async {
     final db = await instance;
-    final rows = await db.query(
+    final direct = await db.query(
       'metric_series',
+      columns: const ['value'],
       where: 'date = ? AND key = ?',
       whereArgs: [date, key],
       limit: 1,
     );
-    if (rows.isEmpty) return null;
-    return (rows.first['value'] as num?)?.toDouble();
+    // A present row is the answer even when it is null — that is a recorded
+    // abstention, and [metricSeries] does not second-guess it either.
+    if (direct.isNotEmpty) return (direct.first['value'] as num?)?.toDouble();
+    final rows = await metricSeries(key);
+    final row = rows.where((r) => r['date'] == date).firstOrNull;
+    return (row?['value'] as num?)?.toDouble();
   }
 
   /// The FROZEN personal movement floor (g, dynAmp units) + when it was frozen.
@@ -8920,14 +8966,85 @@ class LocalDb {
     bool measuredOnly = false,
   }) async {
     final db = await instance;
-    return db.query(
+    // `metric_series` is the compact index that makes chart reads cheap, not
+    // the only durable copy of a daily value. The full scalar envelope lives
+    // in `day_result` as well. In particular, a prior build could leave a
+    // valid day_result behind while its compact row was never written. Reading
+    // the index alone then made every trend disappear even though the already-
+    // computed history was still safely on disk. (A row that IS there with a
+    // null value is a recorded abstention and is left alone.)
+    //
+    // Read the index first, and fill only its holes from the *served* durable
+    // result. This is deliberately a read-time merge rather than a historical
+    // re-derive: it neither needs raw samples (which are retained briefly) nor
+    // changes any old score. An indexed non-null row always wins, so it remains
+    // the canonical value after a normal successful derive. The served-version
+    // join is crucial here; a newer row written by a build this app cannot
+    // interpret must not leak into a downgraded build's charts.
+    //
+    // rhr/rmssd/readiness also have indexed columns for very old payloads that
+    // predate the `scalars` envelope. All other series keys are intentionally
+    // read only from the named scalar in the persisted payload.
+    Future<List<Map<String, dynamic>>> indexOnly() => db.query(
       'metric_series',
-      where: 'key = ? AND value IS NOT NULL'
+      columns: const ['date', 'key', 'value'],
+      where:
+          'key = ? AND value IS NOT NULL'
           '${measuredOnly ? ' AND date NOT IN ($_importedDatesSql)' : ''}',
       whereArgs: [key],
       orderBy: 'date ASC',
       limit: limit,
     );
+    // Migrations deliberately PURGED these two: early payloads carry an invented
+    // step count and a retired activity figure, and recovering "holes" from
+    // those payloads would bring the numbers back.
+    if (key == 'steps' || key == 'active_min') return indexOnly();
+
+    final indexedColumn = switch (key) {
+      'rhr' => 'rhr',
+      'rmssd' => 'rmssd',
+      'readiness' => 'readiness',
+      _ => null,
+    };
+    final recoveredValue = indexedColumn == null
+        ? 'json_extract(r.payload_json, ?)'
+        : 'COALESCE(json_extract(r.payload_json, ?), r.$indexedColumn)';
+    final directFilter =
+        'key = ? AND value IS NOT NULL'
+        '${measuredOnly ? ' AND date NOT IN ($_importedDatesSql)' : ''}';
+    final recoveredFilter =
+        'r.skipped = 0 AND r.partial = 0 AND current.date IS NULL '
+        // Inside a CASE on the joined row so SQLite cannot evaluate it before
+        // the join: parsing every day's payload to discard most of them is the
+        // cost this read must not have.
+        'AND CASE WHEN current.date IS NULL '
+        'THEN json_valid(r.payload_json) ELSE 0 END '
+        '${measuredOnly ? 'AND r.day_id NOT IN ($_importedDatesSql) ' : ''}';
+    final limitSql = limit == null ? '' : ' LIMIT ?';
+    final args = <Object?>[key, key, r'$.scalars.' + key, key];
+    if (limit != null) args.add(limit);
+
+    try {
+      return await db.rawQuery(
+      'SELECT date, key, value FROM ('
+      'SELECT date, key, value FROM metric_series WHERE $directFilter '
+      'UNION ALL '
+      'SELECT date, key, value FROM ('
+      'SELECT r.day_id AS date, ? AS key, $recoveredValue AS value '
+      'FROM day_result r $_servedDayJoin '
+      'LEFT JOIN metric_series current '
+      'ON current.date = r.day_id AND current.key = ? '
+      'WHERE $recoveredFilter'
+      ') recovered WHERE value IS NOT NULL'
+      ') ORDER BY date ASC$limitSql',
+      args,
+      );
+    } on DatabaseException catch (e) {
+      // JSON1 is not compiled into every platform's SQLite (older Android).
+      // Hole-filling is a bonus there; the index alone is still a real answer.
+      if (!'$e'.contains('no such function')) rethrow;
+      return indexOnly();
+    }
   }
 
   /// The TRAILING [n] non-null values for [key] — the newest n days, returned
@@ -8944,15 +9061,10 @@ class LocalDb {
     int n, {
     bool measuredOnly = true,
   }) async {
-    final db = await instance;
-    final rows = await db.rawQuery(
-      'SELECT value FROM metric_series '
-      'WHERE key = ? AND value IS NOT NULL '
-      '${measuredOnly ? 'AND date NOT IN ($_importedDatesSql) ' : ''}'
-      'ORDER BY date DESC LIMIT ?',
-      [key, n],
-    );
-    return [for (final r in rows.reversed) (r['value'] as num).toDouble()];
+    if (n <= 0) return const [];
+    final rows = await metricSeries(key, measuredOnly: measuredOnly);
+    final from = (rows.length - n).clamp(0, rows.length);
+    return [for (final r in rows.skip(from)) (r['value'] as num).toDouble()];
   }
 
   static Future<Map<String, dynamic>?> baseline(String key) async {
@@ -9150,7 +9262,9 @@ class LocalDb {
       for (final row in rows)
         (row['payload_json'] is String) ? row['payload_json'] as String : '',
     ];
-    final prepared = await Isolate.run(() => _reencodeBatch(payloads));
+    final prepared = kIsWeb
+        ? _reencodeBatch(payloads)
+        : await Isolate.run(() => _reencodeBatch(payloads));
     // The window the compare-and-set below exists to close: the rows were read,
     // the encode took real time, and nothing has been locked yet. A test drives
     // a competing write through here rather than racing a sleep against it —
@@ -9388,6 +9502,15 @@ class LocalDb {
       where: 'state = ?',
       whereArgs: ['running'],
     );
+    // A web derive pass that hit `dart:isolate is not supported on dart4web`
+    // (or any other throw) leaves the job `failed` and nothing retries until
+    // the user syncs again — re-queue derive jobs on launch.
+    await db.update(
+      'compute_jobs',
+      {'state': 'queued', 'updated_at': now},
+      where: 'scope = ? AND state = ?',
+      whereArgs: ['derive', 'failed'],
+    );
   }
 
   static Future<void> enqueueDeriveJob({
@@ -9406,7 +9529,10 @@ class LocalDb {
       bool hasType(String t) =>
           active.any((row) => row['type']?.toString() == t);
       if (type == 'derive_light') {
-        if (hasType('derive_light') || hasType('derive_heavy')) return;
+        // A heavy pass is the eventual, complete catch-up after a capture has
+        // settled.  It must not suppress the small live refreshes that make
+        // newly received data visible while that capture is still running.
+        if (hasType('derive_light')) return;
       } else if (type == 'derive_heavy') {
         if (hasType('derive_heavy')) return;
         await txn.delete(
@@ -9434,16 +9560,21 @@ class LocalDb {
     });
   }
 
-  static Future<Map<String, dynamic>?> takeNextComputeJob() async {
+  static Future<Map<String, dynamic>?> takeNextComputeJob({
+    String? type,
+  }) async {
     final db = await instance;
     return db.transaction((txn) async {
       final now = DateTime.now().millisecondsSinceEpoch;
+      final whereType = type == null ? '' : ' AND type = ?';
+      final args = <Object?>['queued', now];
+      if (type != null) args.add(type);
       final rows = await txn.rawQuery(
         'SELECT * FROM compute_jobs '
-        'WHERE state = ? AND (next_run_at IS NULL OR next_run_at <= ?) '
+        'WHERE state = ? AND (next_run_at IS NULL OR next_run_at <= ?)$whereType '
         'ORDER BY priority DESC, updated_at ASC, created_at ASC '
         'LIMIT 1',
-        ['queued', now],
+        args,
       );
       if (rows.isEmpty) return null;
       final row = rows.first;
@@ -10256,6 +10387,19 @@ class LocalDb {
     );
   }
 
+  /// Newest 1 Hz band HR row on disk — for Home when the live stream is quiet.
+  static Future<Map<String, dynamic>?> latestStoredHr() async {
+    final db = await instance;
+    final rows = await db.query(
+      'decoded_onehz',
+      columns: ['rec_ts', 'hr'],
+      where: 'hr > 0 AND ${derivableSourceSql()}',
+      orderBy: 'rec_ts DESC',
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first;
+  }
+
   /// Per-session HR aggregates over the 1 Hz substrate for every session in
   /// [fromTs, toTs] (epoch SECONDS): {session_id: {n, avg_hr, min_hr, max_hr}}.
   /// One indexed range join — powers the workout list's avg-bpm / no-data
@@ -10390,79 +10534,6 @@ class LocalDb {
   // rather than risk a DROP TABLE migration for no real benefit.
 
   // ── decoded retention ───────────────────────────────────────────────────────
-
-  /// Delete decoded substrate / structured band signals / events whose RECORD
-  /// TIME (epoch seconds) is strictly before [cutoffSec].
-  static Future<int> pruneDecodedBeforeRecTs(int cutoffSec) async {
-    final db = await instance;
-    // `deleted` used to just stay 0 forever - none of the txn.delete() calls'
-    // return values (rows actually deleted) were ever added to it, so the
-    // caller's `if (deleted > 0) log(...)` never fired even on a real prune.
-    int deleted = 0;
-    await db.transaction((txn) async {
-      // decoded_rr shares the rec_ts key, so a plain rec_ts range delete covers
-      // every beat in the window — no counter subquery, no orphan sweep (there
-      // are no counter-orphans once parent and child are keyed the same way).
-      deleted += await txn.delete(
-        'decoded_rr',
-        where: 'rec_ts < ?',
-        whereArgs: [cutoffSec],
-      );
-      deleted += await txn.delete(
-        'decoded_onehz',
-        where: 'rec_ts < ?',
-        whereArgs: [cutoffSec],
-      );
-      deleted += await txn.delete(
-        'samples',
-        where: 'ts < ?',
-        whereArgs: [cutoffSec],
-      );
-      deleted += await txn.delete(
-        'events',
-        where: 'ts < ?',
-        whereArgs: [cutoffSec],
-      );
-      // band_events keeps its WEAR AND CHARGE TRANSITIONS forever; everything
-      // else in it goes at the cutoff. `detectNaps` rejects bouts that overlap
-      // an off-wrist or on-charger span, and those spans are built by
-      // `_toggleSpans` out of exactly these four ids — so with them pruned at
-      // 3 days, any re-derive of an older day ran the nap detector with BOTH
-      // rejection lists empty and a charging session on the desk could score as
-      // a nap. Nap history rewrote itself, quietly, just for being looked at.
-      //
-      // Same shape as the band_battery exemption below (a 3-day cap
-      // structurally destroys a lifetime series), and the same size argument:
-      // on the three real exports these four ids are 87, 22 and 12 rows across
-      // 8 to 11 days — a few thousand a year. Event 33 alone is ~1900 A DAY,
-      // which is why the exemption is four ids and not the whole table.
-      deleted += await txn.delete(
-        'band_events',
-        where: 'ts < ? AND event_id NOT IN (?, ?, ?, ?)',
-        whereArgs: [
-          cutoffSec,
-          proto.EventId.chargingOn,
-          proto.EventId.chargingOff,
-          proto.EventId.wristOn,
-          proto.EventId.wristOff,
-        ],
-      );
-      // THE UNDECODABLE ARCHIVE IS THINNED, NOT KEPT WHOLE. See
-      // [thinRawArchiveBefore] — this is the only caller, so the archive is
-      // capped by the same retention pass that caps the substrate.
-      deleted += await _thinRawArchiveVia(txn, cutoffSec * 1000);
-      // band_battery is NOT pruned here. It was, at the 3-day substrate cutoff,
-      // which structurally capped the battery-health series at 3 days — while
-      // batteryHealth() reports `charge_cycles` (rising 0→1 charging edges) and
-      // `full_charge_mv` (rolling max mV while charging), both of which only
-      // mean anything across the life of the pack. A year-old band would have
-      // reported 1 cycle. Six narrow columns a few minutes apart is not a
-      // storage problem; the 1 Hz substrate is.
-      // ponytail: unbounded, so give it its own multi-year cutoff if a real
-      // install's table ever shows up big.
-    });
-    return deleted;
-  }
 
   /// Bytes SQLite is holding in the free page list — deleted, reusable, and
   /// invisible to the user, who sees only the file size.

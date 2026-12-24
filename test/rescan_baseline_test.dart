@@ -88,6 +88,7 @@ void main() {
     // trailing window of each baseline key) to prove the inputs actually move.
     // Isolate this test's baseline pool from the shared suite DB.
     await (await LocalDb.instance).delete('metric_series');
+    await (await LocalDb.instance).delete('day_result');
     for (var i = 1; i <= 5; i++) {
       await seedDay('2026-02-0$i',
           finalized: true, rhr: 55, rmssd: 60, readiness: 70, resp: 14);

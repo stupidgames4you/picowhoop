@@ -124,16 +124,50 @@ void main() {
         // job is parked, `runs` cannot advance no matter how long anything
         // takes. That makes this deterministic rather than merely patient.
         await _until(() => s.snapshot()['pending_light'] == true);
-        expect(runs, 0,
-            reason: 'a queued job must not run while a workout is live');
+        expect(
+          runs,
+          0,
+          reason: 'a queued job must not run while a workout is live',
+        );
 
         s.setWorkoutActive(false);
         // But the positive direction MUST poll. The drain does several DB
         // round-trips, and a fixed 120 ms sleep here passed locally and failed
         // on a slower CI runner — a flake I introduced in the previous commit.
         await _until(() => runs == 1);
-        expect(runs, 1,
-            reason: 'and it must drain once the session ends, not be dropped');
+        expect(
+          runs,
+          1,
+          reason: 'and it must drain once the session ends, not be dropped',
+        );
+      },
+    );
+
+    test(
+      'a capture does not block analysis of data already saved locally',
+      () async {
+        final kinds = <DeriveJobKind>[];
+        final live = DeriveScheduler(
+          run: ({required DeriveJobKind kind}) async => kinds.add(kind),
+          log: logs.add,
+          onChanged: () {},
+          lightSettle: const Duration(milliseconds: 10),
+          heavySettle: const Duration(milliseconds: 10),
+        );
+        addTearDown(live.dispose);
+
+        live.setOffloadActive(true);
+        live.requestHeavy();
+        live.markStoredData();
+
+        await _until(() => kinds.length == 2);
+        expect(
+          kinds,
+          [DeriveJobKind.heavy, DeriveJobKind.light],
+          reason:
+              'both jobs score the durable snapshot; Bluetooth capture is not '
+              'an analysis gate',
+        );
       },
     );
 
@@ -159,14 +193,21 @@ void main() {
         capped.setWorkoutActive(true);
         capped.markStoredData();
         await _until(() => capped.snapshot()['pending_light'] == true);
-        expect(cappedRuns, 0,
-            reason: 'inside the cap the hold works exactly as before');
+        expect(
+          cappedRuns,
+          0,
+          reason: 'inside the cap the hold works exactly as before',
+        );
 
         // The workout is never ended. The cap alone must release the work.
         await _until(() => cappedRuns == 1);
-        expect(cappedRuns, 1,
-            reason: 'past the cap the queued job must run — the workout is '
-                'forgotten, not in progress');
+        expect(
+          cappedRuns,
+          1,
+          reason:
+              'past the cap the queued job must run — the workout is '
+              'forgotten, not in progress',
+        );
 
         // And work arriving AFTER expiry runs too: the pipeline is unwedged
         // for the rest of the session, not for one job.
@@ -199,8 +240,11 @@ void main() {
       capped.setWorkoutActive(true);
       capped.markStoredData();
       await _until(() => capped.snapshot()['pending_light'] == true);
-      expect(cappedRuns, 1,
-          reason: 'a fresh session holds again — the expiry must not stick');
+      expect(
+        cappedRuns,
+        1,
+        reason: 'a fresh session holds again — the expiry must not stick',
+      );
       capped.setWorkoutActive(false);
       await _until(() => cappedRuns == 2);
       expect(cappedRuns, 2);
@@ -243,19 +287,26 @@ void main() {
       final attemptsAtFirstClaim = (claimed['attempts'] as num).toInt();
 
       // While claimed, nothing else can take it.
-      expect(await LocalDb.takeNextComputeJob(), isNull,
-          reason: 'a running job must not be handed out twice');
+      expect(
+        await LocalDb.takeNextComputeJob(),
+        isNull,
+        reason: 'a running job must not be handed out twice',
+      );
 
       await LocalDb.requeueComputeJob(id);
 
       final again = await LocalDb.takeNextComputeJob();
-      expect(again, isNotNull,
-          reason: 'a requeued job must be claimable again, not stranded');
+      expect(
+        again,
+        isNotNull,
+        reason: 'a requeued job must be claimable again, not stranded',
+      );
       expect(again!['id'].toString(), id);
       expect(
         (again['attempts'] as num).toInt(),
         attemptsAtFirstClaim,
-        reason: 'the requeue undid the increment, so the second claim starts '
+        reason:
+            'the requeue undid the increment, so the second claim starts '
             'from the same count as the first — a deferral is not a retry',
       );
 
@@ -285,61 +336,62 @@ void main() {
       ]) {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(ch, (c) async {
-          calls.add(c);
-          return true;
-        });
+              calls.add(c);
+              return true;
+            });
       }
     });
 
-    test('enable then release round-trips the flag and hits the channel',
-        () async {
-      expect(ScreenWake.isHeld, isFalse);
-      await ScreenWake.enable();
-      expect(ScreenWake.isHeld, isTrue);
-      expect(calls.single.method, 'keepAwake');
-      expect((calls.single.arguments as Map)['on'], isTrue);
-      await ScreenWake.release();
-      expect(ScreenWake.isHeld, isFalse);
-      expect((calls.last.arguments as Map)['on'], isFalse);
-    });
-
-    test('a platform that refuses does NOT latch, so a retry can succeed',
-        () async {
-      // Android answers false when no activity is attached. Latching the
-      // requested value there left Dart believing the screen was held and
-      // suppressed every later attempt.
-      var refuse = true;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(
-        const MethodChannel('openstrap/edge_tracking'),
-        (c) async {
-          calls.add(c);
-          return !refuse;
-        },
-      );
-      await ScreenWake.enable();
-      expect(ScreenWake.isHeld, isFalse, reason: 'refusal must not latch');
-
-      refuse = false;
-      await ScreenWake.enable();
-      expect(ScreenWake.isHeld, isTrue, reason: 'the retry must go through');
-      expect(calls.length, 2);
-    });
-
     test(
-      'repeated enables do not spam the platform channel',
+      'enable then release round-trips the flag and hits the channel',
       () async {
+        expect(ScreenWake.isHeld, isFalse);
         await ScreenWake.enable();
-        final afterFirst = calls.length;
-        await ScreenWake.enable();
-        await ScreenWake.enable();
-        expect(
-          calls.length,
-          afterFirst,
-          reason: 'the 1 Hz session tick must not hit the channel every second',
-        );
+        expect(ScreenWake.isHeld, isTrue);
+        expect(calls.single.method, 'keepAwake');
+        expect((calls.single.arguments as Map)['on'], isTrue);
+        await ScreenWake.release();
+        expect(ScreenWake.isHeld, isFalse);
+        expect((calls.last.arguments as Map)['on'], isFalse);
       },
     );
+
+    test(
+      'a platform that refuses does NOT latch, so a retry can succeed',
+      () async {
+        // Android answers false when no activity is attached. Latching the
+        // requested value there left Dart believing the screen was held and
+        // suppressed every later attempt.
+        var refuse = true;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+              const MethodChannel('openstrap/edge_tracking'),
+              (c) async {
+                calls.add(c);
+                return !refuse;
+              },
+            );
+        await ScreenWake.enable();
+        expect(ScreenWake.isHeld, isFalse, reason: 'refusal must not latch');
+
+        refuse = false;
+        await ScreenWake.enable();
+        expect(ScreenWake.isHeld, isTrue, reason: 'the retry must go through');
+        expect(calls.length, 2);
+      },
+    );
+
+    test('repeated enables do not spam the platform channel', () async {
+      await ScreenWake.enable();
+      final afterFirst = calls.length;
+      await ScreenWake.enable();
+      await ScreenWake.enable();
+      expect(
+        calls.length,
+        afterFirst,
+        reason: 'the 1 Hz session tick must not hit the channel every second',
+      );
+    });
 
     test('a release fired while an enable is in flight still wins', () async {
       // `_on` only updates AFTER the platform await, so a release arriving
@@ -350,20 +402,23 @@ void main() {
       // stopping it was enough to hit this.
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(
-        const MethodChannel('openstrap/edge_tracking'),
-        (c) async {
-          calls.add(c);
-          // A real channel hop is not instantaneous; this is the window the
-          // race lived in.
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          return true;
-        },
-      );
+            const MethodChannel('openstrap/edge_tracking'),
+            (c) async {
+              calls.add(c);
+              // A real channel hop is not instantaneous; this is the window the
+              // race lived in.
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+              return true;
+            },
+          );
 
       await Future.wait([ScreenWake.enable(), ScreenWake.release()]);
 
-      expect(ScreenWake.isHeld, isFalse,
-          reason: 'the release must win — the screen cannot stay held');
+      expect(
+        ScreenWake.isHeld,
+        isFalse,
+        reason: 'the release must win — the screen cannot stay held',
+      );
       expect(
         [for (final c in calls) (c.arguments as Map)['on']],
         [true, false],
@@ -383,13 +438,18 @@ void main() {
       ]) {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(
-                ch, (c) async => throw PlatformException(code: 'boom'));
+              ch,
+              (c) async => throw PlatformException(code: 'boom'),
+            );
       }
       // Losing the wake flag degrades to "the screen sleeps" — it must never
       // propagate and interrupt a session.
       await expectLater(ScreenWake.enable(), completes);
-      expect(ScreenWake.isHeld, isFalse,
-          reason: 'a throwing channel must not latch either');
+      expect(
+        ScreenWake.isHeld,
+        isFalse,
+        reason: 'a throwing channel must not latch either',
+      );
     });
   });
 
@@ -420,11 +480,13 @@ void main() {
       },
     );
 
-    test('no moving time yet reports nothing rather than dividing by elapsed',
-        () {
-      // Null, not '—': the formatter says "there is no pace" and the screen
-      // drops the stat. A bare dash rendered into a stat slot is a defect.
-      expect(units.pace(120.0, 0), isNull);
-    });
+    test(
+      'no moving time yet reports nothing rather than dividing by elapsed',
+      () {
+        // Null, not '—': the formatter says "there is no pace" and the screen
+        // drops the stat. A bare dash rendered into a stat slot is a defect.
+        expect(units.pace(120.0, 0), isNull);
+      },
+    );
   });
 }

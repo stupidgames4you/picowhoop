@@ -33,6 +33,8 @@ import 'journal_fields.dart';
 import 'local_repository.dart';
 import 'series_codec.dart';
 import '../gps/route_models.dart';
+import '../fitness/temperature_calibration.dart';
+import '../fitness/optical_signal_trend.dart';
 import '../gps/route_math.dart' as rmath;
 
 class LocalRepositoryImpl extends LocalRepository {
@@ -52,6 +54,34 @@ class LocalRepositoryImpl extends LocalRepository {
   final Future<Map<String, dynamic>> Function(Map<String, dynamic>)?
   saveProfileFields;
 
+  @override
+  Future<OpticalSignalTrend> getOpticalSignalTrend() async {
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final middle = now - const Duration(hours: 3).inSeconds;
+    final start = middle - const Duration(hours: 3).inSeconds;
+    final db = await LocalDb.instance;
+    final rows = await db.rawQuery(
+      'SELECT CASE WHEN rec_ts < ? THEN 0 ELSE 1 END AS window, '
+      'AVG((spo2_red_raw + spo2_ir_raw) / 2.0) AS mean, COUNT(*) AS count '
+      'FROM decoded_onehz '
+      'WHERE device_family = ? AND rec_ts >= ? AND rec_ts < ? '
+      'AND spo2_red_raw > 0 AND spo2_ir_raw > 0 '
+      'GROUP BY window',
+      [middle, 'gen4', start, now],
+    );
+    Map<String, dynamic>? earlier, recent;
+    for (final row in rows) {
+      if ((row['window'] as num?)?.toInt() == 0) earlier = row;
+      if ((row['window'] as num?)?.toInt() == 1) recent = row;
+    }
+    return OpticalSignalTrend.compare(
+      earlierMean: (earlier?['mean'] as num?)?.toDouble(),
+      earlierCount: (earlier?['count'] as num?)?.toInt() ?? 0,
+      recentMean: (recent?['mean'] as num?)?.toDouble(),
+      recentCount: (recent?['count'] as num?)?.toInt() ?? 0,
+    );
+  }
+
   // ── helpers ────────────────────────────────────────────────────────────────
 
   /// Decode a day_result row's payload bundle (latest algo_version), or null.
@@ -69,19 +99,36 @@ class LocalRepositoryImpl extends LocalRepository {
   /// recovery". Fallbacks, in order: latest day with sleep → latest day with any
   /// scalars → newest decodable → null. This is what makes Today show yesterday's
   /// data when today hasn't filled yet (and the day-detail seams inherit it).
+  static const _kTodayLookbackDays = 60;
+
   Future<Map<String, dynamic>?> _latestBundle() async {
-    final rows = await LocalDb.recentDayResults(14);
-    Map<String, dynamic>? newest, withScalars;
-    for (final row in rows) {
+    final picked = await _latestDerivedBundle(
+      prefer: (b) => _bundleHasSleep(b),
+    );
+    if (picked != null) return picked.$2;
+    final withScalars = await _latestDerivedBundle(
+      prefer: (b) {
+        final scalars = b['scalars'];
+        return scalars is Map && scalars.isNotEmpty;
+      },
+    );
+    if (withScalars != null) return withScalars.$2;
+    final any = await _latestDerivedBundle();
+    return any?.$2;
+  }
+
+  /// Newest [day_id, bundle] in lookback, optionally filtered by [prefer].
+  Future<(String dayId, Map<String, dynamic> bundle)?> _latestDerivedBundle({
+    bool Function(Map<String, dynamic> b)? prefer,
+  }) async {
+    for (final row in await LocalDb.recentDayResults(_kTodayLookbackDays)) {
+      if (((row['skipped'] as num?) ?? 0).toInt() == 1) continue;
       final b = _decode(row['payload_json']);
-      if (b == null) continue;
-      newest ??= b;
-      if (b['skipped'] == true) continue;
-      final scalars = b['scalars'];
-      if (scalars is Map && scalars.isNotEmpty) withScalars ??= b;
-      if (_bundleHasSleep(b)) return b; // latest COMPLETE day wins
+      final dayId = row['day_id']?.toString();
+      if (dayId == null || b == null || b['skipped'] == true) continue;
+      if (prefer == null || prefer(b)) return (dayId, b);
     }
-    return withScalars ?? newest;
+    return null;
   }
 
   /// True when a bundle carries a real sleep (single-source accounting present).
@@ -89,6 +136,11 @@ class LocalRepositoryImpl extends LocalRepository {
     final acc = ((b['sleep'] as Map?)?['accounting'] as Map?)?['value'];
     return acc is Map && acc['tst_sec'] != null;
   }
+
+  bool _bundleHasOvernightHeadline(Map<String, dynamic> b) =>
+      _bundleHasSleep(b) ||
+      _scalar(b, 'readiness') != null ||
+      _scalar(b, 'rmssd') != null;
 
   /// The cross-day analytics rollup bundle (from the `crossday` baseline), or
   /// null when none has been computed yet OR when the stored one is no longer
@@ -269,6 +321,60 @@ class LocalRepositoryImpl extends LocalRepository {
   // Shape per lib/models/payloads.dart TodayData: {daily:{…}, sleep:{…},
   // nocturnal:{…}, resp:{…}, hrv:{…}, skin_temp:{…}, step_goal}.
 
+  static const _computingNote =
+      'Scores are still being calculated from band recordings already saved on '
+      'this device.';
+  static const _overnightBuildingNote = 'Last night is still being worked out.';
+
+  /// Substrate exists but no bundle/wake row is ready yet — Home still gets
+  /// metric envelopes (honest dashes + reasons) instead of an empty map.
+  Future<Map<String, dynamic>> _todayWhileComputing({
+    required String todayDay,
+    required Map<String, dynamic>? todayFresh,
+    required String activityState,
+    required String overnightState,
+    required bool showingPriorOvernight,
+    String? latestRawDay,
+    required int decodedRows,
+    int storedDerivedDays = 0,
+    String? overnightDayId,
+  }) async {
+    final overnightNote = overnightState == 'building'
+        ? _overnightBuildingNote
+        : (showingPriorOvernight
+            ? needInputNote('scored_night')
+            : _computingNote);
+    final activityNote = activityState == 'building'
+        ? _computingNote
+        : needInputNote('today_activity');
+
+    final daily = {
+      'readiness': _scalarMetric(null, 'HIGH', note: overnightNote),
+      'resting_hr': _scalarMetric(null, 'HIGH', note: overnightNote),
+      'strain': _scalarMetric(null, 'ESTIMATE', note: activityNote),
+      'wear_min': _scalarMetric(null, 'ESTIMATE', note: _computingNote),
+      'calories': _scalarMetric(null, 'ESTIMATE', note: activityNote),
+      'calories_total': _scalarMetric(null, 'ESTIMATE', note: activityNote),
+      'steps': _scalarMetric(null, 'ESTIMATE', note: activityNote),
+    };
+    return {
+      'daily': daily,
+      'sleep': const {},
+      'status': {
+        'today_day': todayDay,
+        'overnight_state': overnightState,
+        'activity_state': activityState,
+        'showing_prior_overnight': showingPriorOvernight,
+        'overnight_day': overnightDayId ?? todayFresh?['overnight_day'],
+        'latest_raw_day': latestRawDay,
+        'decoded_onehz': decodedRows,
+        'stored_derived_days': storedDerivedDays,
+        'computing': true,
+      },
+      'step_goal': await _stepGoal(),
+    };
+  }
+
   @override
   Future<Map<String, dynamic>> getToday() async {
     // Refresh when the row is missing OR when its `today_day` is no longer the
@@ -284,32 +390,66 @@ class LocalRepositoryImpl extends LocalRepository {
       todayFresh = await _freshness('today');
     }
     final todayDay = todayFresh?['today_day']?.toString() ?? _todayLocalLabel();
+    final storedDerivedDays = await LocalDb.countDerivedDays();
     final todayBundle = await _bundle(todayDay);
-    final overnightBundle = await _latestBundle();
+    final overnightPick = await _latestDerivedBundle(
+      prefer: (b) => _bundleHasOvernightHeadline(b),
+    );
+    final overnightBundle = overnightPick?.$2 ?? await _latestBundle();
+    final overnightDayId = overnightPick?.$1 ??
+        (await _latestDerivedBundle())?.$1 ??
+        todayFresh?['overnight_day']?.toString();
     final overnightState =
         todayFresh?['overnight_state']?.toString() ?? 'missing';
     final activityState =
         todayFresh?['activity_state']?.toString() ?? 'missing';
     final showingPriorOvernight =
-        todayFresh?['showing_prior_overnight'] == true;
-    final showOvernight = overnightState == 'ready' || showingPriorOvernight;
+        todayFresh?['showing_prior_overnight'] == true ||
+        (overnightDayId != null &&
+            overnightDayId.isNotEmpty &&
+            overnightDayId != todayDay);
+    final showOvernight = overnightState == 'ready' ||
+        showingPriorOvernight ||
+        (overnightBundle != null && _bundleHasOvernightHeadline(overnightBundle));
     final sleepBundle = showOvernight ? overnightBundle : null;
-    final activityBundle = activityState == 'ready' ? todayBundle : null;
-    final wakeFeatures = activityState == 'ready'
+    // Use whatever was already derived for today — do not wait for sync or a
+    // fresh heavy pass to finish before showing the last computed strain/steps.
+    //
+    // TODAY ONLY. Strain, steps and energy accumulate over one day, so an
+    // earlier day's total under today's date is a wrong number, not a stale
+    // one. With no bundle yet, today's own interim wake features answer.
+    final activityBundle = todayBundle;
+    var wakeFeatures = activityState == 'ready' || todayBundle != null
         ? null
         : await _wakeFeatures(todayDay);
     final b = sleepBundle ?? activityBundle;
     if (b == null && wakeFeatures == null) {
-      return {
-        'daily': const {},
-        'sleep': const {},
-        'status': {
-          'today_day': todayDay,
-          'overnight_state': overnightState,
-          'activity_state': activityState,
-        },
-        'step_goal': await _stepGoal(),
-      };
+      final capture = await _freshness('capture');
+      final decodedN = (capture?['decoded_onehz'] as num?)?.toInt() ?? 0;
+      if (decodedN <= 0 && overnightBundle == null && storedDerivedDays <= 0) {
+        return {
+          'daily': const {},
+          'sleep': const {},
+          'status': {
+            'today_day': todayDay,
+            'overnight_state': overnightState,
+            'activity_state': activityState,
+            'stored_derived_days': storedDerivedDays,
+          },
+          'step_goal': await _stepGoal(),
+        };
+      }
+      return _todayWhileComputing(
+        todayDay: todayDay,
+        todayFresh: todayFresh,
+        activityState: activityState,
+        overnightState: overnightState,
+        showingPriorOvernight: showingPriorOvernight,
+        latestRawDay: capture?['latest_raw_day']?.toString(),
+        decodedRows: decodedN,
+        storedDerivedDays: storedDerivedDays,
+        overnightDayId: overnightDayId,
+      );
     }
     final clinical = sleepBundle == null
         ? const <String, dynamic>{}
@@ -507,10 +647,10 @@ class LocalRepositoryImpl extends LocalRepository {
         'activity_day': todayFresh?['activity_day'],
         'activity_computed_at': todayFresh?['activity_computed_at'],
         'overnight_state': overnightState,
-        'overnight_day': todayFresh?['overnight_day'],
+        'overnight_day': overnightDayId ?? todayFresh?['overnight_day'],
         'overnight_computed_at': todayFresh?['overnight_computed_at'],
-        'showing_prior_overnight':
-            todayFresh?['showing_prior_overnight'] == true,
+        'showing_prior_overnight': showingPriorOvernight,
+        'stored_derived_days': storedDerivedDays,
       },
       'step_goal': await _stepGoal(),
     };
@@ -716,10 +856,28 @@ class LocalRepositoryImpl extends LocalRepository {
     };
   }
 
+  /// Nights whose overnight mean passed the settled-temperature gate.
+  Future<int> _stableSkinTempNights() async {
+    final rows = await LocalDb.metricSeries('skin_temp_adc');
+    var stable = 0;
+    for (final row in rows) {
+      final date = row['date']?.toString();
+      if (date == null || date.isEmpty) continue;
+      final bundle = await _bundleForDate(date);
+      if (bundle == null) continue;
+      final settled =
+          (_sub(bundle, 'scalars.skin_temp_settled_frac') as num?)?.toDouble();
+      if (TemperatureCalibration.isStableNight(settled)) stable++;
+    }
+    return stable;
+  }
+
   /// Relative skin-temp deviation block. Present once a value exists; otherwise
   /// a `need_baseline:have=H,need=3` note so the card shows "Need N more nights"
   /// instead of a bare "—" (skin-temp z needs ≥3 nights of ADC baseline).
   Future<Map<String, dynamic>> _skinTempBlock(Map<String, dynamic> b) async {
+    final stableNights = await _stableSkinTempNights();
+    final phase = TemperatureCalibration.phaseFor(stableNights).name;
     final z = _scalar(b, 'skin_temp_z');
     if (z != null) {
       // The ENVELOPE, not a bare `{'value': z}`. `Metric.isEmpty` is
@@ -735,10 +893,23 @@ class LocalRepositoryImpl extends LocalRepository {
         'tier': (env?['tier'] as String?) ?? ana.Tier.relative,
         'inputs_used': env?['inputs_used'] ?? const ['skin_temp_raw'],
         'note': ?env?['note'],
+        'calibration_phase': phase,
+        'calibration_nights': stableNights,
+        'calibration_label': TemperatureCalibration.label(stableNights),
+        'calibration_nights_remaining':
+            TemperatureCalibration.nightsRemaining(stableNights),
       };
     }
-    final have = (await LocalDb.metricSeries('skin_temp_adc')).length;
-    return {'value': null, 'note': 'need_baseline:have=$have,need=3'};
+    final rawNights = (await LocalDb.metricSeries('skin_temp_adc')).length;
+    return {
+      'value': null,
+      'note': 'need_baseline:have=$rawNights,need=3',
+      'calibration_phase': phase,
+      'calibration_nights': stableNights,
+      'calibration_label': TemperatureCalibration.label(stableNights),
+      'calibration_nights_remaining':
+          TemperatureCalibration.nightsRemaining(stableNights),
+    };
   }
 
   // ── day drill-downs ─────────────────────────────────────────────────────────

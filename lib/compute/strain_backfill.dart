@@ -34,7 +34,7 @@ import 'package:openstrap_analytics/onehz.dart' as ana;
 
 import '../data/day_label.dart';
 import '../data/db.dart';
-import 'derivation_engine.dart' show kAlgoVersion, rawRetentionDays;
+import 'derivation_engine.dart' show kAlgoVersion;
 
 /// `compute_freshness` key marking the rescale as already applied. Bumped with
 /// the algo version so a future rescale is a new one-shot rather than a no-op.
@@ -114,7 +114,9 @@ Future<StrainBackfillResult> backfillStrainScale({
   final days = <String>[
     for (final r in strainRows) ?(r['date'] as String?),
   ]..sort();
-  final cutoff = _shiftDays(days.last, -rawRetentionDays);
+  final cutoff = _shiftDays(days.last, -3);
+  // Raw is kept for good now, so a day of any age may still have it.
+  final withRaw = (await LocalDb.decodedRecTsMaxByDay()).keys.toSet();
 
   var seriesDays = 0;
   var bundleDays = 0;
@@ -127,7 +129,7 @@ Future<StrainBackfillResult> backfillStrainScale({
   final alreadyCurrent = await LocalDb.dayResultIds(kAlgoVersion);
 
   for (final day in days) {
-    if (day.compareTo(cutoff) >= 0) continue;
+    if (day.compareTo(cutoff) >= 0 || withRaw.contains(day)) continue;
     if (alreadyCurrent.contains(day)) continue;
 
     // Cheapest gate first: a day with no stored TRIMP cannot be rescaled at

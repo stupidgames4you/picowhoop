@@ -247,11 +247,11 @@ void main() {
     expect(await LocalDb.foreignFamilyDates(), isEmpty);
   });
 
-  test('the 3-day prune keeps wear/charge transitions and drops the rest',
+  test('band events are kept and off-wrist spans stay reconstructable',
       () async {
     await _useFreshDb('v42_band_events_test.db');
     const old = 1000;
-    // Two transitions and one chatty event, all well behind the cutoff.
+    // Two transitions and one chatty event.
     await LocalDb.insertEvent(proto.EventId.wristOff, old, 'aa01',
         deviceId: LocalDb.kPrimaryDeviceId);
     await LocalDb.insertEvent(proto.EventId.wristOn, old + 100, 'aa02',
@@ -259,11 +259,9 @@ void main() {
     await LocalDb.insertEvent(33, old + 50, 'aa03',
         deviceId: LocalDb.kPrimaryDeviceId);
 
-    await LocalDb.pruneDecodedBeforeRecTs(old + 10000);
-
     expect(
       await _count('SELECT COUNT(*) FROM band_events WHERE event_id = 33'),
-      0,
+      1,
     );
     expect(
       await _count(
@@ -331,75 +329,6 @@ void main() {
       );
     },
   );
-
-  test('raw_archive thins to a 1-in-60 sample behind the retention edge',
-      () async {
-    await _useFreshDb('v42_archive_thin_test.db');
-    const cutoffSec = 2000000;
-    for (var i = 0; i < 600; i++) {
-      await LocalDb.archiveRawRecord(
-        ArchiveRecord(
-          counter: i,
-          hex: 'ab${i.toString().padLeft(6, '0')}',
-          packetType: 47,
-          recTs: null, // undecodable ⇒ we never learned its record time
-          capturedAt: (cutoffSec - 86400) * 1000,
-          reason: 'undecodable_rec_v20',
-        ),
-      );
-    }
-    // A different reason, same age — not this rule's business.
-    await LocalDb.archiveRawRecord(
-      ArchiveRecord(
-        counter: 7,
-        hex: 'cc0007',
-        packetType: 47,
-        recTs: null,
-        capturedAt: (cutoffSec - 86400) * 1000,
-        reason: 'undecodable_rec_v25',
-      ),
-    );
-    // v20, but INSIDE the retention window — kept at full rate.
-    await LocalDb.archiveRawRecord(
-      ArchiveRecord(
-        counter: 1,
-        hex: 'dd0001',
-        packetType: 47,
-        recTs: null,
-        capturedAt: (cutoffSec + 86400) * 1000,
-        reason: 'undecodable_rec_v20',
-      ),
-    );
-
-    await LocalDb.pruneDecodedBeforeRecTs(cutoffSec);
-
-    // 600 rows at 1-in-60 ⇒ counters 0, 60, … 540.
-    expect(
-      await _count(
-        "SELECT COUNT(*) FROM raw_archive WHERE reason = 'undecodable_rec_v20' "
-        'AND captured_at < ?',
-        [cutoffSec * 1000],
-      ),
-      10,
-    );
-    expect(
-      await _count(
-        "SELECT COUNT(*) FROM raw_archive WHERE reason = 'undecodable_rec_v25'",
-      ),
-      1,
-    );
-    expect(
-      await _count(
-        "SELECT COUNT(*) FROM raw_archive WHERE reason = 'undecodable_rec_v20' "
-        'AND captured_at >= ?',
-        [cutoffSec * 1000],
-      ),
-      1,
-    );
-    // Idempotent: running it again takes nothing more.
-    await LocalDb.pruneDecodedBeforeRecTs(cutoffSec);
-    expect(await _count('SELECT COUNT(*) FROM raw_archive'), 12);
-  });
 
   test('band_backlog records a connect and never guesses a device', () async {
     await _useFreshDb('v42_backlog_test.db');
@@ -548,32 +477,6 @@ void main() {
         );
         expect(await _count('SELECT COUNT(*) FROM metric_series_version'),
             derived);
-
-        final before = await _count('SELECT COUNT(*) FROM raw_archive');
-        final byReason = await db.rawQuery(
-          'SELECT reason, COUNT(*) AS n FROM raw_archive GROUP BY reason',
-        );
-        // Thin at "now", so the whole export is behind the retention edge.
-        final thinned = await LocalDb.thinRawArchiveBefore(
-          DateTime.now().millisecondsSinceEpoch,
-        );
-        final after = await _count('SELECT COUNT(*) FROM raw_archive');
-        // ignore: avoid_print
-        print('[v42] ${p.basename(src)} archive $before → $after '
-            '(-$thinned) by_reason=$byReason');
-        expect(after, before - thinned);
-        // Nothing but the one thinned reason is touched.
-        for (final r in byReason) {
-          if (r['reason'] == 'undecodable_rec_v20') continue;
-          expect(
-            await _count(
-              'SELECT COUNT(*) FROM raw_archive WHERE reason = ?',
-              [r['reason']],
-            ),
-            r['n'],
-            reason: '${r['reason']} must not be thinned',
-          );
-        }
 
         final health = await LocalDb.schemaHealth();
         expect(health['ok'], isTrue, reason: '$src $health');

@@ -2131,7 +2131,7 @@
   "settingsNo": "Non",
   "settingsContribute": "Contribuer",
   "settingsResetTitle": "Tout supprimer ?",
-  "settingsResetBody": "Ceci supprime, définitivement et sans copie ailleurs :\n\n· chaque jour mesuré, sommeil, séance et itinéraire\n· chaque résultat de labo, repas, dose de médicament, habitude, séance de respiration et série enregistrée\n· votre journal, suivi de cycle et lignes de base glissantes\n· votre profil, chaque préférence et toute clé IA stockée\n· le widget d’écran d’accueil et chaque rappel programmé\n\nLe bracelet est dissocié et ne peut pas renvoyer l’historique déjà transmis. Exportez depuis Vos données d’abord si vous voulez une copie.",
+  "settingsResetBody": "Ceci supprime définitivement, de l’app sur cet appareil :\n\n· chaque jour mesuré, sommeil, séance et itinéraire\n· chaque résultat de labo, repas, dose de médicament, habitude, séance de respiration et série enregistrée\n· votre journal, suivi de cycle et lignes de base glissantes\n· votre profil, chaque préférence et toute clé IA stockée\n· le widget d’écran d’accueil et chaque rappel programmé\n\nLe bracelet est dissocié et ne peut pas renvoyer l’historique déjà transmis. Exportez depuis Vos données d’abord si vous voulez une copie.\n\nLes fichiers de sauvegarde et les exports déjà enregistrés sont conservés, tout comme ce qui a déjà été écrit dans votre app de santé. Supprimez-les vous-même si vous voulez aussi les effacer.",
   "settingsResetKeepData": "Conserver mes données",
   "settingsResetDeleteEverything": "Tout supprimer",
   "settingsNavTitle": "Réglages",

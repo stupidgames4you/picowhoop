@@ -38,8 +38,8 @@ void main() {
         DateTime(2026, 8, 5, 0, 1),
         DateTime(2026, 8, 5, 0, 3),
       ]);
-      expect(samples[0].beatsPerMinute, 72);
-      expect(samples[1].beatsPerMinute, anyOf(73, 74));
+      expect(samples[0].beatsPerMinute, 73);
+      expect(samples[1].beatsPerMinute, 74);
     });
 
     test('Android sends all normalized samples in one replace call', () async {
@@ -121,8 +121,8 @@ void main() {
 
         final wrote = await exportContinuousHeartRateDay(
           rows: [
-            _row(start.add(const Duration(minutes: 2)), 90.5),
-            _row(start.add(const Duration(minutes: 1)), 80.9),
+            _row(start.add(const Duration(minutes: 2)), 89.5),
+            _row(start.add(const Duration(minutes: 1)), 80.4),
             _row(start.add(const Duration(minutes: 3)), 0),
           ],
           start: start,

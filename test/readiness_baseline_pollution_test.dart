@@ -88,6 +88,7 @@ void main() {
   test('trailingSeriesValues is de-duplicated no matter how often a day rederives',
       () async {
     await (await LocalDb.instance).delete('metric_series');
+    await (await LocalDb.instance).delete('day_result');
     // 28 distinct real days.
     for (var i = 1; i <= 28; i++) {
       await seedDay('2026-04-${i.toString().padLeft(2, '0')}', 60.0 + i);
@@ -111,6 +112,7 @@ void main() {
   test('trailingSeriesValues returns the NEWEST n (oldest→newest), not the oldest n',
       () async {
     await (await LocalDb.instance).delete('metric_series');
+    await (await LocalDb.instance).delete('day_result');
     // 30 days with strictly increasing readiness so newest vs oldest is obvious.
     for (var i = 1; i <= 30; i++) {
       await seedDay('2026-05-${i.toString().padLeft(2, '0')}', 40.0 + i);
@@ -137,6 +139,7 @@ void main() {
   test('load ignores a valid polluted rolling_artifact, even when all finalized',
       () async {
     await (await LocalDb.instance).delete('metric_series');
+    await (await LocalDb.instance).delete('day_result');
     // Clean canonical store: 28 distinct, FINALIZED days. All-finalized is the
     // case where a derive sweep does no work and the old self-heal (which only
     // ran inside _refreshBaselines on a working sweep) never fired.
@@ -184,6 +187,7 @@ void main() {
 
   Future<void> seedSweepDays(String month, int n) async {
     await (await LocalDb.instance).delete('metric_series');
+    await (await LocalDb.instance).delete('day_result');
     for (var i = 1; i <= n; i++) {
       // Distinct readiness AND distinct rhr per day, so "did this day's own
       // value leak into its own window" is decidable by value.

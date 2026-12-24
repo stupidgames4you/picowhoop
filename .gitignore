@@ -29,6 +29,10 @@ migrate_working_dir/
 **/doc/api/
 **/ios/Flutter/.last_build_id
 .dart_tool/
+.flutter-appdata/
+.web-preview-state.json
+.generated-l10n/
+.tools/
 .flutter-plugins-dependencies
 .pub-cache/
 .pub/

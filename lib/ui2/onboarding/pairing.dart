@@ -11,6 +11,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
@@ -124,11 +125,15 @@ class _PairingScreenState extends State<PairingScreen> {
     final app = context.read<AppState>();
     setState(() {
       _phase = PairPhase.scanning;
-      _detail = '';
+      _detail = kIsWeb
+          ? 'Opening Chrome\'s nearby-device chooser…'
+          : 'Looking for your band…';
       _blocker = null;
     });
     try {
-      if (await app.accessorySetupSupported()) {
+      // Chrome requires requestDevice() during this tap. Do not await the
+      // mobile-only AccessorySetup probe first: that loses browser activation.
+      if (!kIsWeb && await app.accessorySetupSupported()) {
         await app.pairViaAccessorySetup();
       } else {
         final found = await app.scanForBand();
@@ -136,10 +141,38 @@ class _PairingScreenState extends State<PairingScreen> {
           if (mounted) setState(() => _phase = PairPhase.notFound);
           return;
         }
+        if (mounted) {
+          setState(() => _detail =
+              'WHOOP selected. Opening its Bluetooth connection…');
+        }
         await app.pairWith(found);
       }
       if (!mounted) return;
-      setState(() => _phase = PairPhase.paired);
+      // Saving Chrome's selected device is not the same thing as opening its
+      // GATT connection. `pairWith` starts the first session before it
+      // returns; do not call this a successful pair (or jump to Today) when
+      // that session has already failed underneath us.
+      if (!app.engine.isConnected) {
+        setState(() {
+          _phase = PairPhase.failed;
+          // Put the actual connection sequence on the failure screen. The
+          // newest line alone is often only "could not reach the band"; the
+          // preceding engine lines say whether it was GATT, service discovery
+          // or notification setup that stopped.
+          _detail = app.logLines.take(8).join('\n');
+          if (_detail.isEmpty) {
+            _detail = kIsWeb
+                ? 'Chrome selected the band, but the Bluetooth connection did not complete.'
+                : 'The band was found, but the Bluetooth connection did not complete.';
+          }
+        });
+        return;
+      }
+      // Pairing is the decision, not an extra confirmation screen. The first
+      // sync keeps running in the background and its live progress is shown
+      // on Today, so take the person forward as soon as the system picker
+      // hands us a band instead of making them press Continue once more.
+      _continueToApp();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -150,19 +183,39 @@ class _PairingScreenState extends State<PairingScreen> {
     }
   }
 
+  /// A picker result means the user has deliberately completed the pairing
+  /// step, even if the first GATT sync is still catching up or has dropped.
+  /// The old view sent its `Continue` button back into [_pair], reopening the
+  /// browser chooser indefinitely and trapping a successfully selected band
+  /// on this screen. Enter the app instead; connection state is surfaced on
+  /// the dashboard and reconnect remains active in the background.
+  void _continueToApp() {
+    if (widget.onSkip != null) {
+      widget.onSkip!();
+    } else {
+      OnboardingBypass.mark(OnboardingBypass.kPairing);
+      Navigator.of(context).maybePop();
+    }
+  }
+
   @override
-  Widget build(BuildContext c) => PairingView(
-        phase: _phase,
-        detail: _detail,
-        blocker: _blocker,
-        onPair: _pair,
-        onSkip: widget.onSkip,
-      );
+  Widget build(BuildContext c) {
+    final app = c.watch<AppState>();
+    return PairingView(
+      phase: _phase,
+      detail: _detail,
+      transportStage: _phase == PairPhase.scanning ? app.engine.phase : null,
+      blocker: _blocker,
+      onPair: _phase == PairPhase.paired ? _continueToApp : _pair,
+      onSkip: widget.onSkip,
+    );
+  }
 }
 
 class PairingView extends StatelessWidget {
   final PairPhase phase;
   final String detail;
+  final BleConnState? transportStage;
   final VoidCallback onPair;
   final VoidCallback? onSkip;
 
@@ -174,6 +227,7 @@ class PairingView extends StatelessWidget {
     required this.phase,
     required this.onPair,
     this.detail = '',
+    this.transportStage,
     this.blocker,
     this.onSkip,
   });
@@ -186,7 +240,9 @@ class PairingView extends StatelessWidget {
     // Devices screen cannot drift into two different accounts of one state.
     final blocked = phase == PairPhase.bluetoothBlocked
         ? localizedBandStatus(
-            c, bandStatusFor(connection: 'disconnected', blocker: blocker))
+            c,
+            bandStatusFor(connection: 'disconnected', blocker: blocker),
+          )
         : null;
     return Scaffold(
       backgroundColor: p.bg,
@@ -195,37 +251,54 @@ class PairingView extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(S.x4, S.x8, S.x4, S.x8),
           children: [
             Icon(
-                blocked == null
-                    ? LucideIcons.bluetooth
-                    : LucideIcons.bluetoothOff,
-                size: 36,
-                color: p.on(C.blue)),
+              blocked == null
+                  ? LucideIcons.bluetooth
+                  : LucideIcons.bluetoothOff,
+              size: 36,
+              color: p.on(C.blue),
+            ),
             const SizedBox(height: S.x5),
             Text(_title(c, phase, blocker), style: F.t1.copyWith(color: p.ink)),
             const SizedBox(height: S.x3),
-            Text(_body(c, phase, blocker), style: F.body.copyWith(color: p.ink2)),
+            Text(
+              _body(c, phase, blocker),
+              style: F.body.copyWith(color: p.ink2),
+            ),
             if (blocked?.fix != null) ...[
               const SizedBox(height: S.x3),
-              Text(blocked!.fix!,
-                  style: F.body.copyWith(
-                      color: p.on(C.blue), fontWeight: FontWeight.w600)),
+              Text(
+                blocked!.fix!,
+                style: F.body.copyWith(
+                  color: p.on(C.blue),
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
             ],
             if (busy) ...[
-              const SizedBox(height: S.x8),
-              Center(child: CircularProgressIndicator(color: p.on(C.blue))),
+              const SizedBox(height: S.x5),
+              _ConnectionProgress(
+                stage: transportStage,
+                detail: detail,
+              ),
             ],
             ..._advice(c, phase, detail),
             const SizedBox(height: S.x8),
-            BigButton(_cta(c, phase),
-                icon: LucideIcons.radio,
-                color: C.blue,
-                onTap: busy ? null : onPair),
+            BigButton(
+              _cta(c, phase),
+              icon: LucideIcons.radio,
+              color: C.blue,
+              onTap: busy ? null : onPair,
+            ),
             if (onSkip != null && phase != PairPhase.paired) ...[
               const SizedBox(height: S.x3),
               // Never disabled, not even mid-scan: waiting out a scan you
               // already know will fail is exactly the trap this exists for.
-              BigButton(AppLocalizations.of(c)?.pairingSkipForNow ?? 'Skip for now',
-                  color: C.blue, soft: true, onTap: onSkip),
+              BigButton(
+                AppLocalizations.of(c)?.pairingSkipForNow ?? 'Skip for now',
+                color: C.blue,
+                soft: true,
+                onTap: onSkip,
+              ),
               const SizedBox(height: S.x2),
               Text(
                 AppLocalizations.of(c)?.pairingSkipNote ??
@@ -244,14 +317,17 @@ class PairingView extends StatelessWidget {
     final l = AppLocalizations.of(c);
     return switch (phase) {
       PairPhase.bluetoothBlocked => localizedBandStatus(
-          c, bandStatusFor(connection: 'disconnected', blocker: blocker))
-        .title,
-      PairPhase.idle => l?.pairingIdleTitle ?? 'Wake the band and hold it close',
+        c,
+        bandStatusFor(connection: 'disconnected', blocker: blocker),
+      ).title,
+      PairPhase.idle =>
+        l?.pairingIdleTitle ?? 'Wake the band and hold it close',
       PairPhase.scanning => l?.pairingScanningTitle ?? 'Looking for your band',
       PairPhase.notFound => l?.pairingNotFoundTitle ?? 'No band in range',
       PairPhase.bondRefused =>
         l?.pairingBondRefusedTitle ?? 'The band refused the pairing',
-      PairPhase.cancelled => l?.pairingCancelledTitle ?? 'Pairing was cancelled',
+      PairPhase.cancelled =>
+        l?.pairingCancelledTitle ?? 'Pairing was cancelled',
       PairPhase.failed => l?.pairingFailedTitle ?? 'Pairing did not complete',
       PairPhase.paired => l?.pairingPairedTitle ?? 'Paired',
     };
@@ -261,25 +337,32 @@ class PairingView extends StatelessWidget {
     final l = AppLocalizations.of(c);
     return switch (phase) {
       PairPhase.bluetoothBlocked => localizedBandStatus(
-          c, bandStatusFor(connection: 'disconnected', blocker: blocker))
-        .reason,
-      PairPhase.idle => l?.pairingIdleBody ??
-          'Take the band off the charger, put it on your wrist and keep the '
-              'phone within arm’s reach.',
-      PairPhase.scanning => l?.pairingScanningBody ??
-          'A band that has just come off the charger can take up to half a '
-              'minute to start advertising.',
-      PairPhase.notFound => l?.pairingNotFoundBody ??
-          'Nothing answered the scan. The band advertises only when it is '
-              'awake and not already connected to another phone.',
-      PairPhase.bondRefused => l?.pairingBondRefusedBody ??
-          'The link came up, but the band would not accept the encryption '
-              'key. That is almost always a stale pairing record on this '
-              'phone rather than a fault in the band.',
-      PairPhase.cancelled => l?.pairingCancelledBody ??
-          'The system picker was dismissed before a band was chosen.',
-      PairPhase.failed => l?.pairingFailedBody ??
-          'The band was reachable but the session did not finish.',
+        c,
+        bandStatusFor(connection: 'disconnected', blocker: blocker),
+      ).reason,
+      PairPhase.idle =>
+        l?.pairingIdleBody ??
+            'Take the band off the charger, put it on your wrist and keep the '
+                'phone within arm’s reach.',
+      PairPhase.scanning =>
+        l?.pairingScanningBody ??
+            'A band that has just come off the charger can take up to half a '
+                'minute to start advertising.',
+      PairPhase.notFound =>
+        l?.pairingNotFoundBody ??
+            'Nothing answered the scan. The band advertises only when it is '
+                'awake and not already connected to another phone.',
+      PairPhase.bondRefused =>
+        l?.pairingBondRefusedBody ??
+            'The link came up, but the band would not accept the encryption '
+                'key. That is almost always a stale pairing record on this '
+                'phone rather than a fault in the band.',
+      PairPhase.cancelled =>
+        l?.pairingCancelledBody ??
+            'The system picker was dismissed before a band was chosen.',
+      PairPhase.failed =>
+        l?.pairingFailedBody ??
+            'The band was reachable but the session did not finish.',
       PairPhase.paired => l?.pairingPairedBody ?? 'Setting up the first sync.',
     };
   }
@@ -289,7 +372,8 @@ class PairingView extends StatelessWidget {
     return switch (phase) {
       PairPhase.idle => l?.pairingFindMyBand ?? 'Find my band',
       PairPhase.scanning => l?.pairingSearching ?? 'Searching…',
-      PairPhase.cancelled => l?.pairingOpenPickerAgain ?? 'Open the picker again',
+      PairPhase.cancelled =>
+        l?.pairingOpenPickerAgain ?? 'Open the picker again',
       PairPhase.paired => l?.actionContinue ?? 'Continue',
       _ => l?.pairingTryAgain ?? 'Try again',
     };
@@ -300,51 +384,125 @@ class PairingView extends StatelessWidget {
     final l = AppLocalizations.of(c);
     return switch (phase) {
       PairPhase.notFound => [
-          const SizedBox(height: S.x6),
-          StatusCard(
-            l?.pairingNotFoundAdviceTitle ??
-                'Three things stop a band answering',
-            l?.pairingNotFoundAdviceBody ??
-                'It is still on the charger; it is out of range; or it is '
-                    'still connected to another phone or to the vendor app.',
-            fix: l?.pairingNotFoundAdviceFix ??
-                'Force-quit the other app, then scan again',
-            icon: LucideIcons.searchX,
-          ),
-        ],
+        const SizedBox(height: S.x6),
+        StatusCard(
+          l?.pairingNotFoundAdviceTitle ?? 'Three things stop a band answering',
+          l?.pairingNotFoundAdviceBody ??
+              'It is still on the charger; it is out of range; or it is '
+                  'still connected to another phone or to the vendor app.',
+          fix:
+              l?.pairingNotFoundAdviceFix ??
+              'Force-quit the other app, then scan again',
+          icon: LucideIcons.searchX,
+        ),
+      ],
       PairPhase.bondRefused => [
-          const SizedBox(height: S.x6),
-          StatusCard(
-            l?.pairingBondRefusedAdviceTitle ??
-                'Forget the band in Bluetooth settings first',
-            l?.pairingBondRefusedAdviceBody ??
-                'Open the phone’s Bluetooth settings, forget the band, '
-                    'then scan again here. The refused key is the old pairing '
-                    'record, and only the system can clear it.',
-            fix: l?.pairingBondRefusedAdviceFix ?? 'Open Bluetooth settings',
-            icon: LucideIcons.unlink,
-          ),
-          if (detail.isNotEmpty) ...[
-            const SizedBox(height: S.x3),
-            _Detail(detail),
-          ],
+        const SizedBox(height: S.x6),
+        StatusCard(
+          l?.pairingBondRefusedAdviceTitle ??
+              'Forget the band in Bluetooth settings first',
+          l?.pairingBondRefusedAdviceBody ??
+              'Open the phone’s Bluetooth settings, forget the band, '
+                  'then scan again here. The refused key is the old pairing '
+                  'record, and only the system can clear it.',
+          fix: l?.pairingBondRefusedAdviceFix ?? 'Open Bluetooth settings',
+          icon: LucideIcons.unlink,
+        ),
+        if (detail.isNotEmpty) ...[
+          const SizedBox(height: S.x3),
+          _Detail(detail),
         ],
+      ],
       PairPhase.failed => [
-          const SizedBox(height: S.x6),
-          StatusCard(
-            l?.pairingFailedAdviceTitle ??
-                'The band was found but the session did not finish',
-            l?.pairingFailedAdviceBody ??
-                'Scanning again from a metre away normally works.',
-            icon: LucideIcons.triangleAlert,
-          ),
-          if (detail.isNotEmpty) ...[
-            const SizedBox(height: S.x3),
-            _Detail(detail),
-          ],
+        const SizedBox(height: S.x6),
+        StatusCard(
+          l?.pairingFailedAdviceTitle ??
+              'The band was found, but setup stopped',
+          l?.pairingFailedAdviceBody ??
+              'The connection log below says which step stopped. Keep the '
+                  'WHOOP close and fully close any other app connected to it '
+                  'before retrying.',
+          icon: LucideIcons.triangleAlert,
+        ),
+        if (detail.isNotEmpty) ...[
+          const SizedBox(height: S.x3),
+          _Detail('Connection log\n$detail'),
         ],
+      ],
       _ => const [],
     };
+  }
+}
+
+/// The pairing state is deliberately decomposed here instead of shown as one
+/// spinner. Chrome's chooser, BLE connection and WHOOP service setup fail for
+/// different reasons, and this is the moment a person needs to know which one
+/// they are waiting on.
+class _ConnectionProgress extends StatelessWidget {
+  const _ConnectionProgress({required this.stage, required this.detail});
+
+  final BleConnState? stage;
+  final String detail;
+
+  int get _active => switch (stage) {
+        BleConnState.discovering => 2,
+        BleConnState.subscribing => 3,
+        BleConnState.settingUp || BleConnState.listening => 4,
+        BleConnState.connecting => 1,
+        _ => 0,
+      };
+
+  @override
+  Widget build(BuildContext c) {
+    final p = P.of(c);
+    const steps = [
+      kIsWeb ? 'Choose the WHOOP in Chrome' : 'Find the WHOOP',
+      'Open Bluetooth connection',
+      'Check WHOOP services',
+      'Enable the data channel',
+      'Start the first sync',
+    ];
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(S.x4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Connection progress',
+                style: F.body.copyWith(
+                    color: p.ink, fontWeight: FontWeight.w700)),
+            const SizedBox(height: S.x2),
+            for (var i = 0; i < steps.length; i++)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 3),
+                child: Row(children: [
+                  Icon(
+                    i < _active
+                        ? LucideIcons.circleCheck
+                        : i == _active
+                        ? LucideIcons.loaderCircle
+                        : LucideIcons.circle,
+                    size: 16,
+                    color: i <= _active ? p.on(C.blue) : p.ink3,
+                  ),
+                  const SizedBox(width: S.x2),
+                  Expanded(
+                    child: Text(steps[i],
+                      style: F.cap.copyWith(
+                          color: i <= _active ? p.ink : p.ink3,
+                          fontWeight:
+                              i == _active ? FontWeight.w700 : FontWeight.w400)),
+                  ),
+                ]),
+              ),
+            if (detail.isNotEmpty) ...[
+              const SizedBox(height: S.x2),
+              Text(detail, style: F.cap.copyWith(color: p.ink2)),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 }
 

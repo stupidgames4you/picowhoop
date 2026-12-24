@@ -1612,7 +1612,16 @@ import 'substrate.dart';
 // had) in exactly the shape that kept "readiness —" live for three releases.
 // kAnalyticsPin/kProtocolPin are UNCHANGED: M5 touches no analytics or
 // protocol code.
-const int kAlgoVersion = 87;
+//
+// v88 — `series.sdnn_5min`: SDNN over consecutive 5-minute windows of the
+// cleaned sleep beats, each stamped with its own start, so Apple Health can be
+// given real readings at real times. And `series.hrv_timeline` no longer
+// differences beats across a dropout or a dropped run, which drew false spikes.
+// Every nightly HRV figure now ignores the 5-minute stretches where the sensor
+// was not tracking a pulse (`quietRr`): on a real night those read ~300 ms SDNN
+// and pulled the whole night up. Nights with a restless wrist will read LOWER
+// HRV than before, and a night of nothing but scatter reads none at all.
+const int kAlgoVersion = 88;
 /// The sibling SHAs this version was derived against, asserted against
 /// pubspec.yaml in test/db_serve_version_and_reads_test.dart.
 ///
@@ -1805,8 +1814,32 @@ const String kProtocolPin = 'fe1464db98b84ac4d3ce6175d54ada11356d6c62';
 // all live in SleepProfilePolicy (pure, unit-tested) — see
 // lib/compute/sleep_profile_policy.dart for the evidence behind each rule.
 
-/// Raw is kept this many days past derivation, then pruned (derived stays).
-const int rawRetentionDays = 3;
+/// A day whose result is still PARTIAL this long after its data stopped
+/// arriving is retried only every [stalePartialRetryDays]. Raw is kept for
+/// good, so without this every such day would be re-scored on every pass.
+const int stalePartialDays = 14;
+const int stalePartialRetryDays = 7;
+
+/// Pending days worth deriving now. [partialComputedAtMs] maps a day whose
+/// newest result at the current algo version is partial or skipped to when that
+/// result was computed. PURE.
+@visibleForTesting
+List<String> dropStalePartials({
+  required List<String> pending,
+  required Map<String, int> rawMaxByDay,
+  required Map<String, int> partialComputedAtMs,
+  required int nowMs,
+}) {
+  final edge = rawMaxByDay.values.fold<int>(0, math.max);
+  return [
+    for (final day in pending)
+      if (partialComputedAtMs[day] == null ||
+          edge - (rawMaxByDay[day] ?? edge) < stalePartialDays * 86400 ||
+          nowMs - partialComputedAtMs[day]! >=
+              stalePartialRetryDays * 86400000)
+        day,
+  ];
+}
 
 /// A day stays recomputable for this long after its wake, then FINALIZES (locks)
 /// — more flash may still drain within this buffer (ARCHITECTURE_V2: ~48 h).
@@ -2124,7 +2157,7 @@ class _BaselineHistoryCache {
 /// baseline-dirty rescan re-derives days (including finalized ones). Kept ≤ the
 /// raw-retention window so every day in scope still has raw to re-derive from;
 /// older days simply aren't in the substrate and are naturally excluded.
-const int _rescanWindowDays = 21;
+const int _rescanWindowDays = 3;
 
 /// Per-day-local page/row accumulator for the prepare stage (see
 /// `_prepareTargetDay`/`_loadSubstrateRange`). Deliberately NOT shared
@@ -2256,6 +2289,16 @@ class DerivationEngine {
 
   Map<String, dynamic> snapshot() => Map<String, dynamic>.from(_diag);
 
+  /// Lets Home show `0/N` before the first day finishes — otherwise the bar
+  /// sits indeterminate for the whole scope/history phase.
+  void _announcePassStart(
+    List<String> orderedDays,
+    void Function(String day, int index, int total)? onDayDone,
+  ) {
+    if (orderedDays.isEmpty) return;
+    onDayDone?.call(orderedDays.first, 0, orderedDays.length);
+  }
+
   /// Run a derivation pass. [heavy]=false runs a bounded light pass over the
   /// freshness-critical day: TODAY when raw has reached today, else the latest
   /// pending day. [heavy]=true sweeps every recomputable day.
@@ -2331,7 +2374,7 @@ class DerivationEngine {
       ];
       if (todoDays.isEmpty) {
         _log('derive: all days finalized — nothing to do');
-        await _pruneOldDecoded(scope.rawDays, dataNowSec);
+        await _pruneIntermediates();
         return 0;
       }
       _diag['todo_days'] = todoDays.length;
@@ -2420,6 +2463,7 @@ class DerivationEngine {
         onDayDone?.call(dayId, completed, orderedDays.length);
       }
 
+      _announcePassStart(orderedDays, onDayDone);
       await runWithConcurrency(orderedDays, _deriveConcurrency, processDay);
 
       // 4. Cross-day rollup + notifications (best-effort).
@@ -2431,14 +2475,9 @@ class DerivationEngine {
         _diag['stage'] = 'notifications';
         await _runNotifications();
       }
-      // 5. Prune raw — never for a day still inside its raw window / un-derived.
-      // Runs on EVERY derive, not just a full restage: `rawRetentionDays` is
-      // the only cap on the 1 Hz substrate, and behind `scope.fullHistory` it
-      // fired only on a manual "Re-analyze data", so an ordinary install grew
-      // ~12 MB/day without bound. `_pruneOldDecoded` is day-scoped and bounded,
-      // so it is safe to run this often.
+      // 5. Storage housekeeping. Raw itself is kept for good.
       _diag['stage'] = 'prune';
-      await _pruneOldDecoded(scope.rawDays, dataNowSec);
+      await _pruneIntermediates();
       // The timezone hold is a FULL-RESTAGE concept — only a restage actually
       // re-derives every held day — so clearing it stays behind fullHistory.
       if (scope.fullHistory) {
@@ -2598,6 +2637,7 @@ class DerivationEngine {
         onDayDone?.call(dayId, completed, orderedDays.length);
       }
 
+      _announcePassStart(orderedDays, onDayDone);
       await runWithConcurrency(orderedDays, _deriveConcurrency, processDay);
       // A SELECTED re-analyze that happens to cover the whole raw history, with
       // every day resolved, is a full restage by any other name — it re-derived
@@ -3132,6 +3172,89 @@ class DerivationEngine {
     Map<InputSignal, List<OwnedSpan>> ownership = const {},
   }) async {
     if (toRecTs < fromRecTs) return Substrate.empty;
+    final oneHzSpans = ownership[InputSignal.hr1Hz] ?? const <OwnedSpan>[];
+    final rrOwnedSpans =
+        ownership[InputSignal.rrIntervals] ?? const <OwnedSpan>[];
+    bool owned(List<OwnedSpan> spans, Map<String, dynamic> r) {
+      if (spans.isEmpty) return true;
+      final owner = spanAt(spans, (r['rec_ts'] as num).toInt())?.deviceId;
+      if (owner == null) return true;
+      return owner == (r['device_id'] as String? ?? LocalDb.kPrimaryDeviceId);
+    }
+
+    // ponytail: main-isolate prepare — acceptable on web where derive already
+    // runs on the UI thread and backlog sizes are usually small.
+    if (kIsWeb) {
+      final builder = DecodedSubstrateBuilder();
+      int? afterRecTs;
+      int? afterCursor;
+      var rangePages = 0;
+      var rangeRows = 0;
+      var rrFrom = fromRecTs;
+      while (true) {
+        final decodedRows = await LocalDb.decodedOneHzBatchByRecTsRange(
+          limit: _rawDecodeBatchSize,
+          fromRecTs: fromRecTs,
+          toRecTs: toRecTs,
+          afterRecTs: afterRecTs,
+          afterCounter: afterCursor,
+        );
+        if (decodedRows.isNotEmpty) {
+          _trackPrepareBatch(decodedRows.length);
+          rangePages += 1;
+          rangeRows += decodedRows.length;
+          if (stats != null) {
+            stats.pages += 1;
+            stats.rows += decodedRows.length;
+          }
+          _enforcePrepareBudget(
+            dayId: dayId,
+            fromRecTs: fromRecTs,
+            toRecTs: toRecTs,
+            rangePages: rangePages,
+            rangeRows: rangeRows,
+          );
+          final lastRecTs = (decodedRows.last['rec_ts'] as num?)?.toInt();
+          final rawRrRows = lastRecTs == null
+              ? const <Map<String, dynamic>>[]
+              : await LocalDb.decodedRrByRecTsRange(
+                  fromRecTs: rrFrom,
+                  toRecTs: lastRecTs,
+                );
+          if (lastRecTs != null) rrFrom = lastRecTs + 1;
+          final frames = [
+            for (final r in decodedRows)
+              if (owned(oneHzSpans, r)) r,
+          ];
+          final rrRows = [
+            for (final r in rawRrRows)
+              if (owned(rrOwnedSpans, r)) r,
+          ];
+          builder.addPage(frames, rrRows);
+          final last = decodedRows.last;
+          afterRecTs = (last['rec_ts'] as num?)?.toInt() ?? afterRecTs;
+          afterCursor = (last['counter'] as num?)?.toInt() ?? afterCursor;
+          if (decodedRows.length < _rawDecodeBatchSize) break;
+          continue;
+        }
+        break;
+      }
+      if (rrFrom <= toRecTs) {
+        final rawTailRr = await LocalDb.decodedRrByRecTsRange(
+          fromRecTs: rrFrom,
+          toRecTs: toRecTs,
+        );
+        final tailRr = [
+          for (final r in rawTailRr)
+            if (owned(rrOwnedSpans, r)) r,
+        ];
+        if (tailRr.isNotEmpty) {
+          builder.addPage(const <Map<String, dynamic>>[], tailRr);
+        }
+      }
+      return builder.build();
+    }
+
     final port = ReceivePort();
     // onError/onExit are LOAD-BEARING. Without them, an uncaught throw inside
     // the worker (a malformed SQLite row reaching one of the numeric reads in
@@ -3188,31 +3311,6 @@ class DerivationEngine {
         fail(StateError('prepare worker exited without a result'));
       }
     });
-    // M5: the resolved spans for this call's window, one list per anchor
-    // signal. Read once, outside the loop — `ownership` never changes while
-    // this range loads.
-    final oneHzSpans = ownership[InputSignal.hr1Hz] ?? const <OwnedSpan>[];
-    final rrOwnedSpans = ownership[InputSignal.rrIntervals] ?? const <OwnedSpan>[];
-    // OWNER IDENTITY, NOT SPAN COUNT.
-    //
-    // The filter used to run only when a list held more than one span, on the
-    // reasoning that one span means one owner means nothing to arbitrate.
-    // `resolveOwnership` treats `priority` as the CANDIDATE list, and
-    // `signal_priority` ships empty, so a second device with real coverage is
-    // not a candidate: the resolver reports ONE span owned by the primary and
-    // that gate then waved the second device's rows straight into the
-    // substrate — the exact opposite of the binding `_prepareTargetDay`
-    // documents.
-    //
-    // A null owner is "no coverage claim for this second", never "excluded",
-    // so it is admitted. With no spans at all (the import path) every row is
-    // admitted, which keeps a day that resolved nothing byte-identical.
-    bool owned(List<OwnedSpan> spans, Map<String, dynamic> r) {
-      if (spans.isEmpty) return true;
-      final owner = spanAt(spans, (r['rec_ts'] as num).toInt())?.deviceId;
-      if (owner == null) return true;
-      return owner == (r['device_id'] as String? ?? LocalDb.kPrimaryDeviceId);
-    }
     try {
       final worker = await ready.future;
       worker.send(const {'type': 'config', 'mode': 'substrate'});
@@ -3388,6 +3486,12 @@ class DerivationEngine {
       for (final day in rawDays)
         if (!finalized.contains(day)) day,
     ];
+    pending = dropStalePartials(
+      pending: pending,
+      rawMaxByDay: rawByDay,
+      partialComputedAtMs: await LocalDb.incompleteDayComputedAt(kAlgoVersion),
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+    );
 
     // decodedRecTsMaxByDay() buckets by the CURRENT device timezone, but
     // `finalized` was frozen under whatever timezone was active when each day
@@ -3516,7 +3620,7 @@ class DerivationEngine {
 
   // ── baseline-dirty recent rescan ─────────────────────────────────────────────
 
-  /// Re-derive the recent (≤ raw-retention) window — INCLUDING finalized days —
+  /// Re-derive the recent [_rescanWindowDays] window — INCLUDING finalized days —
   /// when the rolling baseline has actually shifted, so baseline-DEPENDENT
   /// scalars (readiness/recovery, illness/anomaly, stress) on already-finalized
   /// days refresh as later data moves their baseline.
@@ -3524,7 +3628,7 @@ class DerivationEngine {
   /// CHEAP BY DEFAULT: we gate on a baseline SIGNATURE — a stable hash of the
   /// current rolling baseline compared to the stored `baseline_sig` cursor. If unchanged
   /// we do ~one read and return 0 (no redundant writes). Only a real baseline
-  /// change re-derives, and only the recent window (older raw is already pruned).
+  /// change re-derives, and only the recent window.
   ///
   /// Re-entrant calls are coalesced (shares the `_running` guard with run()).
   /// Best-effort: returns the number of days re-derived (0 on skip/empty/error).
@@ -3587,7 +3691,7 @@ class DerivationEngine {
 
       final history = await _BaselineHistoryCache.load();
       // Same bounded worker-pool pattern as run()/runDays — up to
-      // _rescanWindowDays (21) days is exactly the kind of sweep that used
+      // _rescanWindowDays days is exactly the kind of sweep that used
       // to run fully sequentially for no reason (independent day_id-keyed
       // writes + one frozen baseline snapshot shared read-only here).
       final orderedDays = todoDays.reversed.toList();
@@ -3610,6 +3714,7 @@ class DerivationEngine {
         onDayDone?.call(dayId, completed, orderedDays.length);
       }
 
+      _announcePassStart(orderedDays, onDayDone);
       await runWithConcurrency(orderedDays, _deriveConcurrency, processDay);
 
       await _refreshBaselines();
@@ -5277,90 +5382,16 @@ class DerivationEngine {
     await _refreshCrossDayInputArtifact();
   }
 
-  // ── raw pruning (raw-first invariant) ──────────────────────────────────────
+  // ── superseded intermediates ───────────────────────────────────────────────
 
-  /// Longest the raw-first hold below may keep substrate past
-  /// [rawRetentionDays] for a day that still hasn't produced a complete result.
+  /// Drop superseded generations of the RECOMPUTABLE per-day intermediates.
   ///
-  /// The hold has to be bounded or it is not a hold, it is an off switch. A
-  /// `partial` day is DELIBERATELY never finalized by age (see
-  /// `_derivePreparedDay` — a headline-only row must keep its chance to be
-  /// filled in), and `dayResultIds` excludes both `partial` and `skipped`, so a
-  /// day whose second half fails every single time never becomes "derived" and
-  /// never becomes finalized either. One such day used to latch pruning off for
-  /// the whole install, forever, at ~12 MB/day.
-  static const int _maxRawHoldDays = 14;
-
-  /// The `rec_ts` below which decoded substrate may be deleted, or null when
-  /// nothing may be. PURE — the decision the raw prune is, separated from the
-  /// two DB calls that surround it. See [_pruneOldDecoded] for the contract.
-  @visibleForTesting
-  static int? rawPruneCutoffSec({
-    required int dataNowSec,
-    required List<String> rawDayIds,
-    required Set<String> derivedDayIds,
-  }) {
-    final cutoffSec = dataNowSec - rawRetentionDays * 86400;
-    if (cutoffSec <= 0) return null;
-    final pending = rawDayIds.where((d) => !derivedDayIds.contains(d)).toList()
-      ..sort();
-    if (pending.isEmpty) return cutoffSec;
-    // Hold at the START of the oldest day still owed a result — its own rows
-    // survive, everything before it goes — floored so a permanently stuck day
-    // cannot hold the whole install (see [_maxRawHoldDays]).
-    final barrier = math.max(
-      _localDayLabelToSec(pending.first),
-      dataNowSec - _maxRawHoldDays * 86400,
-    );
-    return barrier < cutoffSec ? barrier : cutoffSec;
-  }
-
-  /// Prune raw older than [rawRetentionDays] BEHIND THE DATA EDGE. Retention is
-  /// measured against the last record timestamp we actually drained
-  /// ([dataNowSec]), never the wall clock, and rows are deleted by their record
-  /// time (`rec_ts`), never receive time (`captured_at`) — a multi-day flash
-  /// backfill received in one sync must not be pruned just because it landed
-  /// "now".
-  ///
-  /// RAW-FIRST, DAY-SCOPED. A day in [rawDayIds] with no complete result at the
-  /// current algo version pulls the cutoff back to ITS OWN start instead of
-  /// aborting the whole prune — the old all-or-nothing guard meant a single
-  /// stuck day kept every older day's substrate too. Bounded by
-  /// [_maxRawHoldDays] so a permanently-stuck day cannot wedge it.
-  ///
-  /// [rawDayIds] must be every day that still HAS substrate (`scope.rawDays`),
-  /// not the days this pass targeted: the day at risk is precisely the one that
-  /// fell out of the scope while still un-derived.
-  ///
-  /// WHY THIS CANNOT RACE A COMPUTATION THAT STILL NEEDS THE ROWS:
-  ///   * Both call sites are inside `run()`, which holds the process-wide
-  ///     `_running` latch across its entire body — no other derive, restage,
-  ///     rescan or import pass can be reading substrate while this runs.
-  ///   * Within this run it is reached only after `runWithConcurrency` has
-  ///     awaited every day's `processDay` (prepare + compute + persist) and
-  ///     after the cross-day rollup, so nothing in flight still holds a claim.
-  ///   * It does not move the retention window — that is still
-  ///     `rawRetentionDays` behind the data edge, exactly as documented. This
-  ///     change only makes the documented window actually apply. Anything that
-  ///     must outlive it has to be PERSISTED into `day_result` when the day is
-  ///     derived rather than re-read from `decoded_onehz` on demand — which is
-  ///     why a workout's average HR is written into the bundle (it was once
-  ///     re-derived lazily and vanished the moment its substrate aged out).
-  Future<void> _pruneOldDecoded(List<String> rawDayIds, int dataNowSec) async {
-    final derivedIds = await LocalDb.dayResultIds(kAlgoVersion);
-    final cutoffSec = rawPruneCutoffSec(
-      dataNowSec: dataNowSec,
-      rawDayIds: rawDayIds,
-      derivedDayIds: derivedIds,
-    );
-    if (cutoffSec == null) return;
-    final deleted = await LocalDb.pruneDecodedBeforeRecTs(cutoffSec);
-    if (deleted > 0) {
-      _log('pruned $deleted decoded rows with rec_ts < $cutoffSec');
-    }
-    // Superseded generations of the recomputable per-day intermediates. Runs
-    // here rather than inside the decoded prune so it stays off the path to a
-    // durable commit.
+  /// RAW IS NEVER PRUNED. The decoded 1 Hz rows, beats, events and archived
+  /// frames are kept for good: the band erases its copy once a sync is
+  /// acknowledged, so a row deleted here is gone everywhere, and with it any
+  /// chance to re-score the day when the maths improves. This used to delete
+  /// everything older than three days.
+  Future<void> _pruneIntermediates() async {
     final stale = await LocalDb.pruneSupersededIntermediates();
     if (stale > 0) {
       _log('pruned $stale superseded intermediate rows');
@@ -5369,8 +5400,8 @@ class DerivationEngine {
 
   /// Storage housekeeping that must run on EVERY derive.
   ///
-  /// Deliberately NOT inside [_pruneOldDecoded]: both of that method's call
-  /// sites sit behind `if (scope.fullHistory)`, and ordinary light/heavy
+  /// Deliberately NOT inside [_pruneIntermediates]: that method's call sites
+  /// once sat behind `if (scope.fullHistory)`, and ordinary light/heavy
   /// derives run with `fullHistory: false`. Putting the back-catalogue rewrite
   /// there made it resumable but effectively unreachable — a normal install
   /// would have converted nothing.
@@ -7497,6 +7528,16 @@ class DerivationEngine {
     _DayBlocksInput input,
     Duration timeout,
   ) async {
+    if (kIsWeb) {
+      return Future.sync(() => _computeDayBlocks(input)).timeout(
+        timeout,
+        onTimeout: () {
+          throw TimeoutException(
+            'day-blocks computation timed out after $timeout',
+          );
+        },
+      );
+    }
     final port = ReceivePort();
     final isolate = await Isolate.spawn(
       _dayBlocksIsolateEntry,
@@ -7567,6 +7608,14 @@ class DerivationEngine {
     Duration timeout, {
     required String label,
   }) async {
+    if (kIsWeb) {
+      return Future.sync(compute).timeout(
+        timeout,
+        onTimeout: () {
+          throw TimeoutException('$label timed out after $timeout');
+        },
+      );
+    }
     final port = ReceivePort();
     final (SendPort, FutureOr<Object?> Function()) message =
         (port.sendPort, compute);

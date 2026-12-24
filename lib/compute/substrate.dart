@@ -756,7 +756,9 @@ Substrate decodeSubstrate(List<String> hexes) {
       final rr = plausibleRrOrNull(r.rrIntervalsMs[b]);
       if (rr != null) {
         rrMs.add(rr);
-        rrTsMs.add(beatTs[b]?.toDouble() ?? t);
+        // Never backwards across a record seam — see `derive_prepare.dart`.
+        final at = beatTs[b]?.toDouble() ?? t;
+        rrTsMs.add(rrTsMs.isEmpty || at > rrTsMs.last ? at : rrTsMs.last);
       }
     }
   }

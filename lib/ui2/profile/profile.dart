@@ -9,6 +9,7 @@
 // tier would have to be sold. What replaces them is what this app actually
 // knows — how much it has measured, and from what.
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
@@ -18,7 +19,9 @@ import '../../l10n/app_localizations.dart';
 import '../../state/app_state.dart';
 import '../../state/locale_controller.dart';
 import '../ui2.dart';
+import 'data.dart' show DataScreen;
 import '../screens/coach.dart' show CoachSetup, coachSubtitle;
+import 'calibration.dart';
 import 'devices.dart';
 import 'settings.dart';
 
@@ -226,6 +229,27 @@ class _ProfileHomeState extends State<ProfileHome> {
   /// reset left Storage on the old size until the screen was left and
   /// re-entered.
   late Future<ProfileStats> _stats = _load();
+  String? _scoreMessage;
+  bool _scoreBusy = false;
+
+  Future<void> _forceScore(AppState app) async {
+    if (_scoreBusy) return;
+    setState(() {
+      _scoreBusy = true;
+      _scoreMessage = null;
+    });
+    try {
+      final msg = await app.forceScoreSavedData();
+      if (mounted) {
+        setState(() {
+          _scoreMessage = msg;
+          _stats = _load();
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _scoreBusy = false);
+    }
+  }
 
   Future<ProfileStats> _load() async {
     final app = context.read<AppState>();
@@ -253,10 +277,15 @@ class _ProfileHomeState extends State<ProfileHome> {
         future: _stats,
         builder: (c, snap) => ProfileHomeView(
           stats: snap.data,
+          scoreMessage: _scoreMessage,
+          scoreBusy: _scoreBusy,
+          onForceScore: () => _forceScore(context.read<AppState>()),
           onDevices: () => _open(c, const MyDevices()),
           onSettings: () => _open(c, const MoreSettings()),
           onEdit: () => _open(c, const EditProfile()),
+          onCalibration: () => _open(c, const CalibrationScreen()),
           onCoach: () => _open(c, const CoachSetup()),
+          onScoreSavedData: () => _open(c, const DataScreen()),
         ),
       );
 }
@@ -265,15 +294,28 @@ class ProfileHomeView extends StatelessWidget {
   /// Null while the counts are still being read — the numbers are absent, not
   /// zero, and a zero rendered during a load is a wrong number on screen.
   final ProfileStats? stats;
-  final VoidCallback? onDevices, onSettings, onEdit, onCoach;
+  final String? scoreMessage;
+  final bool scoreBusy;
+  final VoidCallback? onForceScore;
+  final VoidCallback? onDevices,
+      onSettings,
+      onEdit,
+      onCalibration,
+      onCoach,
+      onScoreSavedData;
 
   const ProfileHomeView(
       {super.key,
       this.stats,
+      this.scoreMessage,
+      this.scoreBusy = false,
+      this.onForceScore,
       this.onDevices,
       this.onCoach,
       this.onSettings,
       this.onEdit,
+      this.onCalibration,
+      this.onScoreSavedData,
       });
 
   @override
@@ -294,6 +336,44 @@ class ProfileHomeView extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(S.x4, 0, S.x4, S.x10),
               children: [
                 const SizedBox(height: S.x4),
+                if (onForceScore != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: S.x4),
+                    child: Surface(
+                      elevation: 2,
+                      child: Padding(
+                        padding: const EdgeInsets.all(S.x4),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              'Band data saved but rings empty?',
+                              style: F.head.copyWith(color: p.ink),
+                            ),
+                            const SizedBox(height: S.x2),
+                            Text(
+                              'This runs scoring immediately (not just "queued"). '
+                              '${kIsWeb ? 'Leave the tab open — web can take several minutes.' : 'Keep the app open — it can take several minutes.'}',
+                              style: F.cap.copyWith(color: p.ink3),
+                            ),
+                            if (scoreMessage != null && scoreMessage!.isNotEmpty) ...[
+                              const SizedBox(height: S.x2),
+                              Text(scoreMessage!,
+                                  style: F.cap.copyWith(color: p.ink2)),
+                            ],
+                            const SizedBox(height: S.x3),
+                            FilledButton(
+                              onPressed:
+                                  scoreBusy ? null : onForceScore,
+                              child: Text(scoreBusy
+                                  ? 'Scoring…'
+                                  : 'Score saved data now'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 settingsGroup(c, l?.profileQuickAccessGroup ?? 'Quick access', [
                   SetRow(LucideIcons.watch, C.blue,
                       l?.profileMyDevices ?? 'My devices',
@@ -307,6 +387,10 @@ class ProfileHomeView extends StatelessWidget {
                       sub: l?.profileEditProfileSub ??
                           'Sex, age, height, weight',
                       onTap: onEdit),
+                  SetRow(LucideIcons.gauge, C.orange,
+                      'Profile & calibration',
+                      sub: 'Resting HR override, step goal, phone steps, sources',
+                      onTap: onCalibration),
                   // THE ONLY DOOR TO THE COACH'S SETUP, and it has to be —
                   // Home's sparkles button is now gated on `coachReady`, so on
                   // a fresh install there is no icon to find it behind. It
@@ -336,6 +420,11 @@ class ProfileHomeView extends StatelessWidget {
                           ? ''
                           : formatBytes(s!.storageBytes!),
                       chevron: false),
+                  SetRow(LucideIcons.chartNoAxesCombined, C.blue,
+                      'Score saved data',
+                      sub: 'Turn downloaded band recordings into sleep, '
+                          'recovery and strain (same as Re-analyze)',
+                      onTap: onScoreSavedData),
                   SetRow(LucideIcons.settings, C.n500,
                       l?.profileMoreSettings ?? 'More settings',
                       // `From $storeName` used to sit on Quick access too. It

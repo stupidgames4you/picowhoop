@@ -59,6 +59,24 @@ void main() {
     expect(recent.any((r) => r['date'] == date), isTrue);
   });
 
+  test(
+    'profile and settings values round-trip in the local database',
+    () async {
+      const profile = '{"name":"Sahil","age":34,"weight_kg":72.4}';
+      await LocalDb.setAppSetting('profile', profile);
+      await LocalDb.setAppSetting('cycle_tracking_enabled', 'true');
+
+      expect(await LocalDb.appSetting('profile'), profile);
+      expect(await LocalDb.appSetting('cycle_tracking_enabled'), 'true');
+
+      // Clearing a profile is different from saving an empty JSON object: the
+      // onboarding gate must be able to tell that no profile exists.
+      await LocalDb.setAppSetting('profile', null);
+      expect(await LocalDb.appSetting('profile'), isNull);
+      expect(await LocalDb.appSetting('cycle_tracking_enabled'), 'true');
+    },
+  );
+
   test('workout session round-trip (live → finalized done)', () async {
     const id = 'w1700000000000';
     final startSec = 1700000000;
@@ -362,8 +380,12 @@ void main() {
     'structured band signals persist event history and battery samples',
     () async {
       const eventHex = '3000070000105e5f';
-      await LocalDb.insertEvent(7, 1600000000, eventHex,
-          deviceId: LocalDb.kPrimaryDeviceId);
+      await LocalDb.insertEvent(
+        7,
+        1600000000,
+        eventHex,
+        deviceId: LocalDb.kPrimaryDeviceId,
+      );
       await LocalDb.insertBandBatterySample(
         ts: 1600000100,
         deviceId: LocalDb.kPrimaryDeviceId,

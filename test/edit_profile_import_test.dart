@@ -14,10 +14,8 @@ import 'package:openstrap_edge/ui2/profile/settings.dart';
 import 'package:openstrap_edge/ui2/ui2.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-Widget _frame(Widget child) => MaterialApp(
-      theme: buildTheme(Brightness.light),
-      home: child,
-    );
+Widget _frame(Widget child) =>
+    MaterialApp(theme: buildTheme(Brightness.light), home: child);
 
 const _initial = {
   'name': 'Sahil',
@@ -43,26 +41,26 @@ void main() {
   }
 
   testWidgets('no importer, no button', (t) async {
-    await t.pumpWidget(_frame(EditProfileView(
-      initial: _initial,
-      onSave: (_) async {},
-    )));
+    await t.pumpWidget(
+      _frame(EditProfileView(initial: _initial, onSave: (_) async {})),
+    );
     expect(find.textContaining('from Apple Health'), findsNothing);
     expect(find.textContaining('from Health Connect'), findsNothing);
   });
 
   testWidgets('the first read says Import, and fills the fields', (t) async {
     await pump(
-        t,
-        EditProfileView(
-          initial: _initial,
-          onSave: (_) async {},
-          onImport: () async => (
-            'Updated weight from the store.',
-            false,
-            {..._initial, 'weight_kg': 70.1, 'age': 35},
-          ),
-        ));
+      t,
+      EditProfileView(
+        initial: _initial,
+        onSave: (_) async {},
+        onImport: () async => (
+          'Updated weight from the store.',
+          false,
+          {..._initial, 'weight_kg': 70.1, 'age': 35},
+        ),
+      ),
+    );
 
     expect(find.textContaining('Import from '), findsOneWidget);
     expect(find.widgetWithText(TextField, '72.4'), findsOneWidget);
@@ -81,12 +79,13 @@ void main() {
 
   testWidgets('a refusal keeps the first verb and changes nothing', (t) async {
     await pump(
-        t,
-        EditProfileView(
-          initial: _initial,
-          onSave: (_) async {},
-          onImport: () async => ('The store granted nothing.', true, null),
-        ));
+      t,
+      EditProfileView(
+        initial: _initial,
+        onSave: (_) async {},
+        onImport: () async => ('The store granted nothing.', true, null),
+      ),
+    );
     await t.tap(find.textContaining('Import from '));
     await t.pumpAndSettle();
 
@@ -95,5 +94,28 @@ void main() {
     // Nothing was read, so nothing is there to refresh.
     expect(find.textContaining('Import from '), findsOneWidget);
     expect(find.textContaining('Refresh from '), findsNothing);
+  });
+
+  testWidgets('a failed durable save leaves the form open and explains why', (
+    t,
+  ) async {
+    await pump(
+      t,
+      EditProfileView(
+        initial: _initial,
+        onSave: (_) async => throw StateError('disk unavailable'),
+      ),
+    );
+
+    await t.tap(find.text('Save'));
+    await t.pumpAndSettle();
+
+    expect(
+      find.text('Could not save your profile. Please try again.'),
+      findsOneWidget,
+    );
+    // The edited fields are still there to retry; a failed save must never
+    // behave as a successful navigation away from the form.
+    expect(find.widgetWithText(TextField, 'Sahil'), findsOneWidget);
   });
 }

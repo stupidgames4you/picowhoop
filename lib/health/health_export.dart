@@ -25,8 +25,10 @@ import 'package:flutter/foundation.dart';
 import 'package:health/health.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../compute/derivation_engine.dart' show DerivationEngine;
 import '../data/db.dart';
 import '../data/series_codec.dart';
+import 'health_energy_buckets.dart';
 import 'health_heart_rate_batch.dart';
 import 'health_sleep_session.dart';
 
@@ -130,7 +132,9 @@ bool healthDeleteClearedRange({required bool deleted, required bool ios}) =>
 /// changes enough that nights already sitting in HealthKit should be replaced
 /// (plugin Core/in-bed misses, leftover 11pm fragments). Does not bump
 /// `kAlgoVersion` — derived metrics are unchanged.
-const kHealthSleepExportEpoch = 'apple-native-1';
+/// `apple-native-2`: HRV moved from whole-night SDNN to the 5-minute SDNN index
+/// ([healthHrvValue]), and energy from flat to hourly placement.
+const kHealthSleepExportEpoch = 'apple-native-2';
 const kHealthSleepExportEpochCursor = 'health_sleep_export_epoch';
 
 Future<void> ensureHealthSleepExportEpoch({
@@ -150,6 +154,86 @@ Future<void> ensureHealthSleepExportEpoch({
   await setCursor('health_export_through', '');
   await setCursor('health_export_retry_state', '');
   await setCursor(kHealthSleepExportEpochCursor, epoch);
+}
+
+/// The nightly HRV value to hand the health store, or null when there is none.
+///
+/// ANDROID: the nocturnal RMSSD scalar, which is what Health Connect models.
+///
+/// APPLE: the SDNN INDEX — the mean of the night's 5-minute SDNNs — and NOT the
+/// whole-night SDNN scalar. SDNN grows with the length of the window it is
+/// taken over, because a night contains slow drifts a short window never sees.
+/// Every other writer of this HealthKit type (an Apple Watch above all) records
+/// short readings, so a whole-night figure sits on a different scale and would
+/// read as a jump in HRV to any app that trends the two together. No fallback
+/// to the whole-night value: an absent reading is honest, a mis-scaled one is
+/// not.
+num? healthHrvValue(Map<String, dynamic> bundle, {required bool isApple}) {
+  if (!isApple) {
+    final v = (bundle['scalars'] as Map?)?['rmssd'];
+    return v is num && v > 0 ? v : null;
+  }
+  final time = ((bundle['clinical'] as Map?)?['hrv_time'] as Map?)?['value'];
+  final v = time is Map ? time['sdnn_index_ms'] : null;
+  return v is num && v > 0 ? v : null;
+}
+
+/// The night's HRV samples to write, each covering the time it was measured.
+///
+/// APPLE: every 5-minute SDNN of the night at its own time. A day derived
+/// before those were stored falls back to their mean ([healthHrvValue], the
+/// same scale) at [midpoint]. ANDROID: the one nocturnal RMSSD at [midpoint].
+List<({DateTime start, DateTime end, double value})> healthHrvSamples(
+  Map<String, dynamic> bundle, {
+  required bool isApple,
+  required DateTime midpoint,
+}) {
+  if (isApple) {
+    final windows = (bundle['series'] as Map?)?['sdnn_5min'];
+    final samples = [
+      if (windows is List)
+        for (final w in windows)
+          if (w is Map && w['t'] is num && w['v'] is num && w['v'] > 0)
+            (
+              start: DateTime.fromMillisecondsSinceEpoch(
+                (w['t'] as num).toInt() * 1000,
+              ),
+              end: DateTime.fromMillisecondsSinceEpoch(
+                ((w['t'] as num).toInt() + 300) * 1000,
+              ),
+              value: (w['v'] as num).toDouble(),
+            ),
+    ];
+    if (samples.isNotEmpty) return samples;
+  }
+  final v = healthHrvValue(bundle, isApple: isApple);
+  return [
+    if (v != null) (start: midpoint, end: midpoint, value: v.toDouble()),
+  ];
+}
+
+/// The span one night's HRV owns: 18:00 the evening before to 18:00 on the day,
+/// stretched to the sleep window if that reaches further.
+({DateTime start, DateTime end}) hrvRewriteWindow(
+  Map<String, dynamic> bundle,
+  DateTime dayStart,
+) {
+  var start = DateTime(dayStart.year, dayStart.month, dayStart.day - 1, 18);
+  var end = DateTime(dayStart.year, dayStart.month, dayStart.day, 18);
+  final sleep = (bundle['sleep'] as Map?)?['window'];
+  final window = sleep is Map ? sleep['value'] : null;
+  if (window is Map) {
+    final on = window['onset_ms'], off = window['offset_ms'];
+    if (on is num) {
+      final t = DateTime.fromMillisecondsSinceEpoch(on.toInt());
+      if (t.isBefore(start)) start = t;
+    }
+    if (off is num) {
+      final t = DateTime.fromMillisecondsSinceEpoch(off.toInt());
+      if (t.isAfter(end)) end = t;
+    }
+  }
+  return (start: start, end: end);
 }
 
 bool shouldAttemptHealthExport({
@@ -233,6 +317,28 @@ Future<PrioritySleepExportResult> exportPrioritySleepBeforeBulk({
   if (!priorityResult.succeeded) return priorityResult;
   await exportBulk(priorityResult.date);
   return priorityResult;
+}
+
+/// Apple Health's useful recovery inputs are a set: the sleep session plus
+/// resting HR and HRV from that same night. Write all three before older
+/// backlog days, otherwise Bevel can wake to a new sleep record paired with
+/// yesterday's cardiac values.
+Future<PrioritySleepExportResult> exportPriorityAppleBevelBeforeBulk({
+  required Iterable<MapEntry<String, Map<String, dynamic>>> newestFirstDays,
+  required Future<bool> Function(String date, Map<String, dynamic> bundle)
+  writeBevelInputs,
+  required Future<void> Function(String? priorityDate) exportBulk,
+}) async {
+  for (final day in newestFirstDays) {
+    if (normalizeHealthSleepSession(day.value) == null) continue;
+    final wrote = await writeBevelInputs(day.key, day.value);
+    final result = PrioritySleepExportResult(date: day.key, succeeded: wrote);
+    if (!result.succeeded) return result;
+    await exportBulk(result.date);
+    return result;
+  }
+  await exportBulk(null);
+  return const PrioritySleepExportResult(date: null, succeeded: true);
 }
 
 class HealthExportSingleFlight {
@@ -332,9 +438,6 @@ class HealthExporter {
   HealthDataType get _hrvType => isApple
       ? HealthDataType.HEART_RATE_VARIABILITY_SDNN
       : HealthDataType.HEART_RATE_VARIABILITY_RMSSD;
-
-  /// The metric scalar feeding the HRV type (sdnn on iOS, rmssd on Android).
-  String get _hrvScalarKey => isApple ? 'sdnn' : 'rmssd';
 
   List<HealthDataType> get _types => [
     HealthDataType.RESTING_HEART_RATE,
@@ -491,12 +594,18 @@ class HealthExporter {
     final un = await _androidUnavailable();
     if (un != null) return un;
     try {
-      await _health.requestAuthorization(
+      final asked = await _health.requestAuthorization(
         _types,
         permissions: _types.map((_) => HealthDataAccess.WRITE).toList(),
       );
+      // On Apple this answers whether the request itself went through, not
+      // which types were allowed. A failure means nothing can be written — an
+      // install signed without the HealthKit entitlement lands here — so it
+      // must not read as ready. Android's answer stays unreliable: ignored.
+      if (isApple && !asked) return HealthLinkState.needsPermission;
     } catch (e) {
       debugPrint('[health] requestAuthorization: $e');
+      if (isApple) return HealthLinkState.needsPermission;
     }
     return HealthLinkState.ready;
   }
@@ -632,6 +741,11 @@ class HealthExporter {
         ));
       }
 
+      // Set only for the current export operation after the priority Apple
+      // Bevel bundle (sleep + RHR + HRV) succeeds. The later bulk pass owns
+      // cursor/retry bookkeeping but must not delete-and-rewrite its stages.
+      String? _priorityAppleSleepDate;
+
       /// One day's bundle, or null if it is missing or undecodable. Never hold
       /// two of these at once.
       Future<Map<String, dynamic>?> bundleFor(String date) async =>
@@ -692,7 +806,8 @@ class HealthExporter {
               // bulk, matching the pre-throttle behaviour. A day with `ok_ms` set
               // carries no pending failure (the success branch clears
               // attempts/last_ms), so the two conditions are mutually exclusive.
-              final throttledBySuccess = okMs != null &&
+              final throttledBySuccess =
+                  okMs != null &&
                   !pendingPriorityDay.finalized &&
                   nowMs - okMs < _kNonFinalizedRewriteInterval.inMilliseconds;
               if (attempts >= _kMaxExportAttempts || throttledBySuccess) {
@@ -733,6 +848,68 @@ class HealthExporter {
               return 0;
             }
           }
+        }
+        if (isApple) {
+          // Same bounded scan as Android: decode one metadata candidate at a
+          // time and retain ONLY the newest usable overnight bundle. Keeping
+          // all 400 decoded payloads here can hold hundreds of MB resident.
+          MapEntry<String, Map<String, dynamic>>? priorityDay;
+          for (final day in pendingDays.where((d) => !d.skipped)) {
+            final bundle = await bundleFor(day.date);
+            if (bundle == null || bundle['skipped'] == true) continue;
+            if (normalizeHealthSleepSession(bundle) != null) {
+              priorityDay = MapEntry(day.date, bundle);
+              break;
+            }
+          }
+          if (priorityDay == null) return exportBulk(null);
+          // The bulk pass owns this day's attempts, backoff and cap, so ask it
+          // the same question first. Not due (just exported cleanly, or backing
+          // off after a failure) means there is nothing to hurry ahead.
+          final candidate = priorityDay.key;
+          final entry = (retryState[candidate] as Map?)
+              ?.cast<String, dynamic>();
+          final attempts = (entry?['attempts'] as num?)?.toInt() ?? 0;
+          DateTime? at(String key) {
+            final ms = (entry?[key] as num?)?.toInt();
+            return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
+          }
+
+          final finalized = pendingDays
+              .firstWhere((day) => day.date == candidate)
+              .finalized;
+          final due = shouldAttemptHealthExport(
+            attempts: attempts,
+            maxAttempts: _kMaxExportAttempts,
+            now: DateTime.now(),
+            lastAttempt: at('last_ms'),
+            backoff: _backoffFor(attempts),
+            lastSuccess: at('ok_ms'),
+            minRewriteInterval: finalized
+                ? Duration.zero
+                : _kNonFinalizedRewriteInterval,
+            force: forceRetry,
+          );
+          if (!due) return exportBulk(null);
+          try {
+            var bulkDone = 0;
+            final priorityResult = await exportPriorityAppleBevelBeforeBulk(
+              newestFirstDays: [priorityDay],
+              writeBevelInputs: _exportPriorityAppleBevelInputs,
+              exportBulk: (priorityDate) async {
+                _priorityAppleSleepDate = priorityDate;
+                bulkDone = await exportBulk(null);
+              },
+            );
+            if (priorityResult.succeeded) return bulkDone;
+          } catch (e) {
+            debugPrint('[health] priority Apple Bevel export: $e');
+          }
+          // One refused type (HRV switched off in Health, say) must not hold
+          // every other day hostage. The bulk pass retries this night and
+          // records the failure against it alone.
+          _priorityAppleSleepDate = null;
+          return exportBulk(null);
         }
         return exportBulk(null);
       }
@@ -785,8 +962,9 @@ class HealthExporter {
             lastSuccess: okMs == null
                 ? null
                 : DateTime.fromMillisecondsSinceEpoch(okMs),
-            minRewriteInterval:
-                finalized ? Duration.zero : _kNonFinalizedRewriteInterval,
+            minRewriteInterval: finalized
+                ? Duration.zero
+                : _kNonFinalizedRewriteInterval,
             force: forceRetry,
           );
           if (!shouldAttempt && attempts >= _kMaxExportAttempts) {
@@ -799,6 +977,7 @@ class HealthExporter {
               date,
               bundle,
               androidSleepAlreadyWritten: date == androidSleepAlreadyWritten,
+              appleSleepAlreadyWritten: date == _priorityAppleSleepDate,
             ); // delete-then-write (idempotent)
             if (ok) {
               if (finalized) {
@@ -862,11 +1041,119 @@ class HealthExporter {
         return done;
       };
 
-      return exportPriorityOrBulk();
+      return await exportPriorityOrBulk();
     } catch (e) {
       debugPrint('[health] exportAll: $e');
       return 0;
     }
+  }
+
+  /// Priority Apple path for Bevel: one overnight bundle's stages, RHR and
+  /// SDNN are all written before any older day is allowed into the bulk loop.
+  /// The normal day pass follows immediately and owns the full retry/cursor
+  /// bookkeeping; this small first write only makes the morning essentials
+  /// available without waiting behind history.
+  Future<bool> _exportPriorityAppleBevelInputs(
+    String date,
+    Map<String, dynamic> bundle,
+  ) async {
+    final dayStart = _localMidnight(date);
+    if (dayStart == null) return false;
+    final dayEnd = DateTime(dayStart.year, dayStart.month, dayStart.day + 1);
+    try {
+      if (!await _appleSleep.replace(
+        bundle: bundle,
+        dayStart: dayStart,
+        dayEnd: dayEnd,
+      )) {
+        return false;
+      }
+
+      // HealthKit returns false when there were no old samples to remove; that
+      // is a normal first-write result, so still write the replacement values.
+      await _deleteOwnSamples(
+        HealthDataType.RESTING_HEART_RATE,
+        dayStart,
+        dayEnd,
+      );
+      await _clearHrv(bundle, dayStart);
+
+      final scalars =
+          (bundle['scalars'] as Map?)?.cast<String, dynamic>() ?? const {};
+      num? scalar(String key) =>
+          scalars[key] is num ? scalars[key] as num : null;
+      final window = _sub(bundle, 'sleep.window.value');
+      final onset = (window?['onset_ms'] as num?)?.toDouble();
+      final offset = (window?['offset_ms'] as num?)?.toDouble();
+      final midpoint = onset != null && offset != null
+          ? DateTime.fromMillisecondsSinceEpoch(((onset + offset) / 2).round())
+          : dayStart.add(const Duration(hours: 12));
+
+      Future<bool> write(
+        HealthDataType type,
+        num? value,
+        HealthDataUnit unit,
+      ) async {
+        if (value == null || value <= 0) return true;
+        return await _health.writeHealthData(
+          value: value.toDouble(),
+          type: type,
+          startTime: midpoint,
+          endTime: midpoint,
+          unit: unit,
+        );
+      }
+
+      final rhr = await write(
+        HealthDataType.RESTING_HEART_RATE,
+        scalar('rhr'),
+        HealthDataUnit.BEATS_PER_MINUTE,
+      );
+      final hrv = await _writeHrv(bundle, midpoint);
+      return rhr && hrv;
+    } catch (e) {
+      debugPrint('[health] priority Apple Bevel inputs: $e');
+      return false;
+    }
+  }
+
+  /// Remove our HRV for this night before it is rewritten.
+  ///
+  /// The readings sit at their real times, so a night that began before
+  /// midnight has some on the PREVIOUS calendar day. Clearing only the day
+  /// would leave those behind to be duplicated by every re-export, and would
+  /// erase the NEXT night's evening readings. See [hrvRewriteWindow].
+  Future<bool> _clearHrv(
+    Map<String, dynamic> bundle,
+    DateTime dayStart,
+  ) {
+    final window = hrvRewriteWindow(bundle, dayStart);
+    return _deleteOwnSamples(_hrvType, window.start, window.end);
+  }
+
+  Future<bool> _writeHrv(Map<String, dynamic> bundle, DateTime midpoint) async {
+    var ok = true;
+    for (final s in healthHrvSamples(
+      bundle,
+      isApple: isApple,
+      midpoint: midpoint,
+    )) {
+      try {
+        ok =
+            await _health.writeHealthData(
+              value: s.value,
+              type: _hrvType,
+              startTime: s.start,
+              endTime: s.end,
+              unit: HealthDataUnit.MILLISECOND,
+            ) &&
+            ok;
+      } catch (e) {
+        debugPrint('[health] write HRV: $e');
+        ok = false;
+      }
+    }
+    return ok;
   }
 
   /// Write one day's metrics. DELETES our prior samples for the day window first
@@ -875,6 +1162,7 @@ class HealthExporter {
     String date,
     Map<String, dynamic> b, {
     bool androidSleepAlreadyWritten = false,
+    bool appleSleepAlreadyWritten = false,
   }) async {
     final dayStart = _localMidnight(date);
     if (dayStart == null) return false;
@@ -903,7 +1191,7 @@ class HealthExporter {
         success = false;
       }
     }
-    if (isApple) {
+    if (isApple && !appleSleepAlreadyWritten) {
       try {
         if (!await _appleSleep.replace(
           bundle: b,
@@ -946,7 +1234,15 @@ class HealthExporter {
     // per-session instead of day-wide.
     var workoutCleared = true;
     for (final t in _rewriteTypes) {
-      if (await _deleteOwnSamples(t, dayStart, dayEnd)) continue;
+      // Heart rate is deleted further down, only once there are replacement
+      // rows in hand: the 1 Hz table it is read from keeps a few days, so a
+      // replay of an older day would erase its heart rate for good.
+      if (t == HealthDataType.HEART_RATE) continue;
+      if (t == _hrvType
+          ? await _clearHrv(b, dayStart)
+          : await _deleteOwnSamples(t, dayStart, dayEnd)) {
+        continue;
+      }
       debugPrint('[health] delete ${t.name} did not clear the day');
       success = false;
       if (t == HealthDataType.WORKOUT) workoutCleared = false;
@@ -995,7 +1291,7 @@ class HealthExporter {
       HealthDataUnit.BEATS_PER_MINUTE,
       mid,
     );
-    await writeAt(_hrvType, sc(_hrvScalarKey), HealthDataUnit.MILLISECOND, mid);
+    if (!await _writeHrv(b, mid)) success = false;
     await writeAt(
       HealthDataType.RESPIRATORY_RATE,
       sc('resp_rate'),
@@ -1003,18 +1299,12 @@ class HealthExporter {
       mid,
     );
 
-    // Hourly buckets spanning [dayStart, dayEnd), shared by the active/basal
-    // energy writers below. Each bucket is a real elapsed clock-hour (not
-    // 1/24th of the day's span — that would give 57.5min/62.5min "hours" on
-    // DST-transition days); the day's actual length (23/24/25 real hours)
-    // instead changes bucketCount, with the final bucket clipped to dayEnd so
-    // it never spills into the next calendar day.
-    final bucketBounds = <DateTime>[dayStart];
-    while (bucketBounds.last.isBefore(dayEnd)) {
-      final next = bucketBounds.last.add(const Duration(hours: 1));
-      bucketBounds.add(next.isAfter(dayEnd) ? dayEnd : next);
-    }
-    final bucketCount = bucketBounds.length - 1;
+    // WHEN the day's energy lands (never how much): by hourly heart rate above
+    // resting where the stored curve covers the day, and never in the future.
+    final now = DateTime.now();
+    final hourlyHr = DerivationEngine.hourlyHrProfile(
+      (b['series'] as Map?)?['hr_curve'],
+    );
 
     // Active energy: chunked into hourly buckets over the day.
     // We subtract workout calories to prevent double-counting, because workouts
@@ -1047,52 +1337,57 @@ class HealthExporter {
       success = false;
     }
 
-    if (cal > 0) {
-      final calPerHour = cal / bucketCount;
-      for (int i = 0; i < bucketCount; i++) {
+    Future<void> writeEnergy(
+      HealthDataType type,
+      List<EnergyBucket> buckets,
+    ) async {
+      for (final bucket in buckets) {
         try {
           final wrote = await _health.writeHealthData(
-            value: calPerHour,
-            type: HealthDataType.ACTIVE_ENERGY_BURNED,
-            startTime: bucketBounds[i],
-            endTime: bucketBounds[i + 1],
+            value: bucket.kcal,
+            type: type,
+            startTime: bucket.start,
+            endTime: bucket.end,
             unit: HealthDataUnit.KILOCALORIE,
           );
           if (!wrote) {
-            debugPrint('[health] write active energy bucket $i returned false');
+            debugPrint('[health] write ${type.name} bucket returned false');
             success = false;
           }
         } catch (e) {
-          debugPrint('[health] write energy bucket $i: $e');
+          debugPrint('[health] write ${type.name} bucket: $e');
           success = false;
         }
       }
     }
 
+    await writeEnergy(
+      HealthDataType.ACTIVE_ENERGY_BURNED,
+      energyBuckets(
+        totalKcal: cal,
+        dayStart: dayStart,
+        dayEnd: dayEnd,
+        now: now,
+        hourlyHr: hourlyHr,
+        restingHr: sc('rhr')?.toDouble(),
+      ),
+    );
+
     // Basal energy = total daily energy (TDEE) − active, chunked hourly.
     final calTotal = sc('calories_total');
     final rawCal = sc('calories');
     if (calTotal != null && rawCal != null && calTotal > rawCal) {
-      final basal = (calTotal - rawCal).toDouble();
-      final basalPerHour = basal / bucketCount;
-      for (int i = 0; i < bucketCount; i++) {
-        try {
-          final wrote = await _health.writeHealthData(
-            value: basalPerHour,
-            type: HealthDataType.BASAL_ENERGY_BURNED,
-            startTime: bucketBounds[i],
-            endTime: bucketBounds[i + 1],
-            unit: HealthDataUnit.KILOCALORIE,
-          );
-          if (!wrote) {
-            debugPrint('[health] write basal energy bucket $i returned false');
-            success = false;
-          }
-        } catch (e) {
-          debugPrint('[health] write basal energy bucket $i: $e');
-          success = false;
-        }
-      }
+      // Basal metabolism does not follow the heart-rate shape, so it stays even
+      // over the hours that have elapsed.
+      await writeEnergy(
+        HealthDataType.BASAL_ENERGY_BURNED,
+        energyBuckets(
+          totalKcal: (calTotal - rawCal).toDouble(),
+          dayStart: dayStart,
+          dayEnd: dayEnd,
+          now: now,
+        ),
+      );
     }
 
     // Continuous Heart Rate (minute-by-minute average).
@@ -1135,6 +1430,18 @@ class HealthExporter {
     } catch (e) {
       debugPrint('[health] query continuous hr: $e');
       success = false;
+    }
+    // Apple only: Health Connect's batch writer replaces the day itself.
+    if (isApple && hrRows != null && hrRows.isNotEmpty) {
+      if (!await _deleteOwnSamples(
+        HealthDataType.HEART_RATE,
+        dayStart,
+        dayEnd,
+      )) {
+        // Writing on top of survivors would double them; retry the day.
+        hrRows = null;
+        success = false;
+      }
     }
     if (hrRows != null) {
       final wroteHeartRate = await exportContinuousHeartRateDay(
@@ -1375,10 +1682,7 @@ String? healthWorkoutTitleForType(String? type) {
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
   if (t.isEmpty) return null;
-  return t
-      .split(' ')
-      .map((w) => w[0].toUpperCase() + w.substring(1))
-      .join(' ');
+  return t.split(' ').map((w) => w[0].toUpperCase() + w.substring(1)).join(' ');
 }
 
 /// Parameterised by [ios] rather than reading `Platform` directly so a unit

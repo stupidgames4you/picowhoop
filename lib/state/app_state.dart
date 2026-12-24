@@ -15,6 +15,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:openstrap_analytics/onehz.dart' as ana;
@@ -52,8 +53,7 @@ import '../data/day_label.dart';
 import '../data/journal_fields.dart'
     show JournalMetricValue, kJournalFieldsByKey;
 import '../data/med_store.dart' show MedDb, MedDef;
-import '../data/auto_backup.dart'
-    show BackupCadence, BackupOutcome, runBackup;
+import '../data/auto_backup.dart' show BackupCadence, BackupOutcome, runBackup;
 import '../stress/breath_phases.dart';
 // `runBackupIfDue` is also the name of the AppState method below, so the pure
 // scheduler is imported under an alias rather than shadowed by it.
@@ -62,6 +62,7 @@ import 'alarm_schedule.dart';
 import 'prefs.dart';
 import '../ble/adapters/signals.dart' show InputSignal;
 import '../ui2/profile/devices.dart' show liveSources, rankSources;
+import '../ui2/live_hr_window.dart';
 import '../data/db.dart';
 import '../data/live_coverage_policy.dart';
 import '../data/local_repository.dart';
@@ -99,17 +100,40 @@ import '../sync/high_freq_wake_window.dart';
 import '../sync/ios_bg_task.dart';
 import '../sync/paired_device.dart';
 import '../sync/sync_policy.dart'
-    show
-        isLinkStale,
-        ReconnectSupervisorAction,
-        superviseReconnect;
+    show isLinkStale, ReconnectSupervisorAction, superviseReconnect;
 import '../sync/update_service.dart';
 import '../telemetry/telemetry_service.dart';
 import '../telemetry/health_uploader.dart';
 import '../widget/widget_service.dart';
 import '../sync/file_log.dart';
+import '../sync/manual_sync_outcome.dart';
+import '../sync/manual_sync_request_gate.dart';
 import 'workout_idle.dart';
 import 'package:uuid/uuid.dart';
+
+/// A native pairing record names an OS-known peripheral, so it can reconnect
+/// on the next launch. On the web, Chrome only gives this page a live device
+/// object after its chooser has been used; the stored id is not a reconnect
+/// handle after a browser reload.
+@visibleForTesting
+bool canResumePairedSession({
+  required bool isWeb,
+  required bool selectedInThisPage,
+}) => !isWeb || selectedInThisPage;
+
+/// A browser reopen must show the records already stored locally.  It should
+/// only schedule derivation when those raw records do not yet have matching
+/// day results; completed history remains a read-only open.
+@visibleForTesting
+bool shouldDeriveSavedDataOnStartup({
+  required bool isWeb,
+  required int unscoredDays,
+  required int derivedDays,
+  required int legacySampleRows,
+}) =>
+    !isWeb ||
+    unscoredDays > 0 ||
+    (derivedDays == 0 && legacySampleRows > 0);
 
 /// The onboarding/app gate states, in order. See [AppState.route].
 /// Flow: loading → pairing → profile (only if incomplete) → shell. The profile
@@ -120,6 +144,44 @@ import 'package:uuid/uuid.dart';
 /// and a retry, rather than the bare untimed spinner [loading] used to sit on
 /// forever when anything in `_init` threw.
 enum AppRoute { loading, failed, welcome, pairing, profile, shell }
+
+/// Observable stages of an explicitly requested PicoWhoop sync.  Bluetooth
+/// history does not provide an honest percentage, so these are milestones, not
+/// invented progress numbers.
+enum ManualSyncPhase {
+  idle,
+  connecting,
+  downloading,
+  processing,
+  exporting,
+  complete,
+
+  /// The band stopped (or the link dropped) before handing everything over.
+  /// What arrived is saved and scored; the rest is still on the band.
+  interrupted,
+
+  /// Picking up after [interrupted] or [failed], on an automatic reconnect.
+  resuming,
+  failed,
+}
+
+/// The terminal result of [AppState.syncNow].  It is intentionally about what
+/// happened locally; a band may validly have no new records to download.
+class ManualSyncResult {
+  const ManualSyncResult({
+    required this.phase,
+    required this.records,
+    required this.healthDays,
+    this.message,
+  });
+
+  final ManualSyncPhase phase;
+  final int records;
+  final int healthDays;
+  final String? message;
+
+  bool get succeeded => phase == ManualSyncPhase.complete;
+}
 
 /// The healed pairing to persist when the band reports [reportedSerial], or
 /// null when nothing should change.
@@ -153,6 +215,11 @@ class AppState extends ChangeNotifier {
   PairedDevice? paired;
   BandLease? _foregroundLease;
 
+  /// Chrome's `BluetoothDevice` object only lives for this loaded page. A
+  /// persisted remote id identifies the band, but cannot recreate that object
+  /// after a reload; a new explicit chooser selection is required then.
+  bool _webBandSelectedThisPage = false;
+
   /// SEAM: the screen data layer. Wired to [LocalRepositoryImpl] in the ctor —
   /// it reads the precomputed day_result / metric_series rows (ZERO heavy
   /// compute on read). Screens still guard on `repo == null` exactly as they did
@@ -167,14 +234,35 @@ class AppState extends ChangeNotifier {
   // timeout, so seeding the scheduler alone left a headless first sweep running
   // the foreground budget. Late-initialized, so this reads the value both
   // constructors have already set by the time anything touches `_derive`.
-  late final DerivationEngine _derive =
-      DerivationEngine(log: _log, background: _background);
+  late final DerivationEngine _derive = DerivationEngine(
+    log: _log,
+    background: _background,
+  );
   late final DeriveScheduler _deriveScheduler = DeriveScheduler(
     run: ({required DeriveJobKind kind}) =>
         _afterDrain(heavy: kind == DeriveJobKind.heavy),
     log: _log,
     onChanged: notifyListeners,
   );
+
+  /// Live derive progress for Home — updated on every scored day in a pass.
+  String? deriveProgressDay;
+  int deriveProgressIndex = 0;
+  int deriveProgressTotal = 0;
+  bool deriveProgressHeavy = false;
+  String? deriveLastError;
+  DateTime? deriveLastSuccessAt;
+  int deriveLastSuccessDayCount = 0;
+
+  /// In-memory derive coordinator stats (`todo_days`, `done_days`, `stage`, …).
+  Map<String, dynamic> get deriveDiagnostics => _derive.snapshot();
+
+  Timer? _scoringPipelineTimer;
+  bool _scoringPipelineRunning = false;
+
+  /// The unscored days the pipeline last queued a pass for. A pass that leaves
+  /// the same days unscored will not do better by being repeated.
+  Set<String> _pipelineAttempted = const {};
 
   /// Profile fed to the analytics (HRmax/calories/TRIMP personalization).
   Profile get _profile => Profile.fromMap(user);
@@ -225,6 +313,14 @@ class AppState extends ChangeNotifier {
   int? _lastRecTs;
   final List<String> logLines = [];
   bool busy = false;
+
+  /// State/result of a user-initiated (button or Shortcuts) sync.  Automatic
+  /// reconnects deliberately do not set this: the UI must not call a passive
+  /// background catch-up a completed manual sync.
+  ManualSyncPhase manualSyncPhase = ManualSyncPhase.idle;
+  ManualSyncResult? lastManualSyncResult;
+  Future<ManualSyncResult>? _manualSync;
+  final ManualSyncRequestGate _manualSyncRequests = ManualSyncRequestGate();
 
   bool _keepAlive = false;
   bool _reconnecting = false;
@@ -324,9 +420,12 @@ class AppState extends ChangeNotifier {
   // ── local profile (was server-side; now device-local) ───────────────────────
   // CLOUD EXCISED: the user's name/sex/age/height/weight + prefs (track_cycle,
   // step_goal, resting_hr…) used to live on the backend behind the JWT. They are
-  // now a small LOCAL map persisted in shared_preferences. This is the on-device
-  // profile the analytics re-layer will read for personalization. `null` until set.
+  // now a small LOCAL map persisted in SQLite. SharedPreferences is a
+  // compatibility mirror for background code that cannot open the database;
+  // the database is authoritative so the profile lives and dies with the rest
+  // of the local health record. `null` until set.
   static const String _kProfile = 'local_profile_json';
+  static const String _kProfileSetting = 'profile';
   Map<String, dynamic>? user;
 
   // ── onboarding choice (new vs existing v2 user) ─────────────────────────────
@@ -339,10 +438,26 @@ class AppState extends ChangeNotifier {
 
   Future<void> _loadProfile() async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_kProfile);
+    // Prefer the database. Existing installations are migrated exactly once
+    // from their prior SharedPreferences-only profile, without making a blank
+    // database look like a deliberate empty profile.
+    String? raw;
+    try {
+      raw = await LocalDb.appSetting(_kProfileSetting);
+    } catch (e) {
+      _log('[profile] durable read failed; using compatibility mirror: $e');
+    }
+    raw ??= prefs.getString(_kProfile);
     if (raw != null) {
       try {
         user = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        // A legacy read gets copied to the authoritative store. Do this only
+        // after successful decoding so a corrupt old blob is never promoted.
+        try {
+          await LocalDb.setAppSetting(_kProfileSetting, raw);
+        } catch (e) {
+          _log('[profile] durable migration failed: $e');
+        }
       } catch (_) {
         /* ignore corrupt blob */
       }
@@ -678,6 +793,7 @@ class AppState extends ChangeNotifier {
     phoneStepsEnabled = false;
     phoneStepsLastSyncedDays = null;
     phoneStepsLastTotal = null;
+    phoneStepsLastError = null;
     phoneStepsToday = 0;
     _phoneStepsDay = null;
     // Stop the sensor BEFORE dropping the rows: on Android the counter keeps
@@ -701,6 +817,11 @@ class AppState extends ChangeNotifier {
   /// comes back empty, and no step count ever appears with nothing to act on.
   int? phoneStepsLastSyncedDays;
   int? phoneStepsLastTotal;
+
+  /// Last phone-pedometer failure, if any. A zero-row result is not itself an
+  /// error (it can be a genuinely quiet day), so keep the failure reason
+  /// separate for the diagnostics screen.
+  String? phoneStepsLastError;
 
   /// Steps the PHONE has banked for today, mirroring `liveStepsForDay`'s own
   /// source rule (phone wins only when it actually has data).
@@ -745,11 +866,14 @@ class AppState extends ChangeNotifier {
       final r = await _phonePedometer.syncRecent(days: days);
       phoneStepsLastSyncedDays = r.daysRead;
       phoneStepsLastTotal = r.totalSteps;
+      phoneStepsLastError = null;
       await _refreshPhoneStepsToday();
       notifyListeners();
       return r.daysRead;
     } catch (e) {
+      phoneStepsLastError = e.toString();
       debugPrint('[phone_steps] sync: $e');
+      notifyListeners();
       return 0;
     }
   }
@@ -907,11 +1031,23 @@ class AppState extends ChangeNotifier {
   Future<Map<String, dynamic>> updateProfile(
     Map<String, dynamic> fields,
   ) async {
-    user = {...?user, ...fields};
+    // Persist before publishing a changed in-memory profile. Otherwise an
+    // interrupted write makes the form look saved until relaunch, exactly the
+    // failure a profile editor must not hide.
+    final next = {...?user, ...fields};
+    final encoded = jsonEncode(next);
+    await LocalDb.setAppSetting(_kProfileSetting, encoded);
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kProfile, jsonEncode(user));
+    // Keep the background-isolate / older-build mirror current. A successful
+    // database write remains durable even if that best-effort mirror fails.
+    try {
+      await prefs.setString(_kProfile, encoded);
+    } catch (e) {
+      _log('[profile] compatibility mirror failed: $e');
+    }
+    user = next;
     notifyListeners();
-    return user!;
+    return next;
   }
 
   // ── automatic backup ────────────────────────────────────────────────────────
@@ -985,6 +1121,7 @@ class AppState extends ChangeNotifier {
   /// calls this last; do not use this one for a destructive user action.
   Future<void> signOut() async {
     final prefs = await SharedPreferences.getInstance();
+    await LocalDb.setAppSetting(_kProfileSetting, null);
     await prefs.remove(_kProfile);
     await prefs.remove(_kOnboard);
     _onboardChoice = null;
@@ -1170,7 +1307,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-
   /// A tapped notification asks the shell to switch to this tab index. The shell
   /// listens; it resets to -1 after consuming. Kept off the ChangeNotifier path so
   /// a deep-link doesn't repaint the whole tree.
@@ -1195,11 +1331,12 @@ class AppState extends ChangeNotifier {
   AppState() {
     final views = WidgetsBinding.instance.platformDispatcher.views;
     final lifecycle = WidgetsBinding.instance.lifecycleState;
-    final isHeadless = views.isEmpty || 
-                       lifecycle == AppLifecycleState.detached || 
-                       lifecycle == null || 
-                       lifecycle == AppLifecycleState.paused || 
-                       lifecycle == AppLifecycleState.hidden;
+    final isHeadless =
+        views.isEmpty ||
+        lifecycle == AppLifecycleState.detached ||
+        lifecycle == null ||
+        lifecycle == AppLifecycleState.paused ||
+        lifecycle == AppLifecycleState.hidden;
     _background = isHeadless;
 
     _gestureDispatcher = GestureDispatcher(
@@ -1228,12 +1365,18 @@ class AppState extends ChangeNotifier {
       // failure contract: `commitNativeBatch` rethrows so
       // `DrainController.commit` still reads durability from a throw.
       onCommitBatch: (raws, samples, trimTokenHex, {archives, deviceFamily}) =>
-          _bandHost.commitNativeBatch(raws, samples, trimTokenHex,
-              archives: archives, deviceFamily: deviceFamily),
+          _bandHost.commitNativeBatch(
+            raws,
+            samples,
+            trimTokenHex,
+            archives: archives,
+            deviceFamily: deviceFamily,
+          ),
       // Pre-setup fallback only: the drain path archives inside commitSyncBatch.
       onArchiveRecord: LocalDb.archiveRawRecord,
-      cursorReader: (base) =>
-          LocalDb.getCursorInt(LocalDb.cursorKeyFor(base, LocalDb.kPrimaryDeviceId)),
+      cursorReader: (base) => LocalDb.getCursorInt(
+        LocalDb.cursorKeyFor(base, LocalDb.kPrimaryDeviceId),
+      ),
       // Debounced compute trigger: with continuous listening there's no discrete
       // "sync done", so the engine coalesces stored-record bursts and fires this
       // once a burst goes quiet. Light pass = freshness-first (TODAY when data has
@@ -1316,7 +1459,8 @@ class AppState extends ChangeNotifier {
       onWorkoutToggle: _toggleWorkoutFromGesture,
       onLogWater: _logWaterFromGesture,
     );
-    this.engine = engine ??
+    this.engine =
+        engine ??
         BleEngine(
           onRecord: _onRecord,
           onState: (s) => _onEngineState(LocalDb.kPrimaryDeviceId, s),
@@ -1339,6 +1483,15 @@ class AppState extends ChangeNotifier {
   /// since `openAppWhenRun = true` may just foreground an already-running
   /// process rather than trigger a fresh launch.
   Future<void> checkPendingSiriRoute() async {
+    if (await WidgetService.consumePendingSync()) {
+      // A cold launch calls this from the constructor, before PairedDevice.load
+      // finishes. Retain the request through initialization so the shortcut
+      // cannot be consumed and incorrectly completed as "No paired band".
+      _manualSyncRequests.request(
+        initialized: initialized,
+        start: () => unawaited(syncNow()),
+      );
+    }
     final route = await WidgetService.consumePendingRoute();
     if (route != null) _handleTapRoute(route);
   }
@@ -1360,6 +1513,8 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _scoringPipelineTimer?.cancel();
+    _scoringPipelineTimer = null;
     _syncQuietTimer?.cancel();
     _syncQuietTimer = null;
     _disposed = true;
@@ -1410,8 +1565,10 @@ class AppState extends ChangeNotifier {
   void debugArmOwnedTimers() {
     _backfillTimer ??= Timer.periodic(_backfillInterval, (_) {});
     _alarmGraceTimer ??= Timer(const Duration(minutes: 5), () {});
-    _breathingRecomputeTimer ??=
-        Timer.periodic(_breathingRecomputeInterval, (_) {});
+    _breathingRecomputeTimer ??= Timer.periodic(
+      _breathingRecomputeInterval,
+      (_) {},
+    );
     _workoutTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {});
   }
 
@@ -1435,11 +1592,7 @@ class AppState extends ChangeNotifier {
   /// [_onLiveFrame] does, with the ingest wall-clock supplied by the caller.
   /// Tests only — lets a test replay a session's frames deterministically.
   @visibleForTesting
-  void debugFeedLiveAccel(
-    List<double> mags, {
-    int? recTs,
-    required int atMs,
-  }) {
+  void debugFeedLiveAccel(List<double> mags, {int? recTs, required int atMs}) {
     _ingestLiveMagsAt(proto.ImuFrame(recTs ?? 0, 0, mags), atMs);
     _trackCoverage(recTs);
   }
@@ -1493,6 +1646,16 @@ class AppState extends ChangeNotifier {
   /// Refreshes the UI when results land so screens re-read the fresh derived rows.
   Future<void> _afterDrain({bool heavy = false}) async {
     final mode = heavy ? 'heavy' : 'light';
+    // The engine answers a second caller with 0 and does nothing. Taking that
+    // for a finished pass let a manual sync export the previous results and
+    // call itself complete, so wait for the engine instead.
+    await waitUntilIdle(() => _derive.running, what: 'The previous analysis');
+    deriveLastError = null;
+    deriveProgressHeavy = heavy;
+    deriveProgressIndex = 0;
+    deriveProgressTotal = 0;
+    deriveProgressDay = null;
+    notifyListeners();
     try {
       // Context for whatever crash/ANR report comes next — the derivation
       // engine's heavy per-day compute is isolate-offloaded, but the
@@ -1503,15 +1666,42 @@ class AppState extends ChangeNotifier {
       TelemetryService.instance.breadcrumb('derive: $mode start');
       // Refresh the UI after EACH day so Today/trends fill in as the sweep runs,
       // not only at the end (a multi-day backfill can be many days of work).
-      await TelemetryService.instance.traced('derive_$mode', () => _derive.run(
-        _profile,
-        heavy: heavy,
-        onDayDone: (day, index, total) async {
-          if (index == total || index == 1 || index % 3 == 0) {
+      var scored = 0;
+      await TelemetryService.instance.traced('derive_$mode', () async {
+        // Re-checked with no await before run() latches: two callers can leave
+        // the wait above together.
+        await waitUntilIdle(
+          () => _derive.running,
+          what: 'The previous analysis',
+        );
+        return scored = await _derive.run(
+          _profile,
+          heavy: heavy,
+          onDayDone: (day, index, total) async {
+            deriveProgressDay = day;
+            deriveProgressIndex = index;
+            deriveProgressTotal = total;
+            deriveProgressHeavy = heavy;
+            _log('[derive] progress $index/$total $day');
+            // First/last day: refresh freshness + bump revision so Home
+            // leaves the "computing" shell as soon as a day_result lands.
+            if (index == 1 || index == total) {
+              await LocalDb.refreshComputeFreshness();
+              bumpInsights();
+            }
             notifyListeners();
-          }
-        },
-      ));
+          },
+        );
+      });
+      // Zero days with no error is the ordinary "everything is already scored"
+      // answer, not a failure.
+      final passError = _derive.snapshot()['last_error']?.toString();
+      if (scored > 0) {
+        deriveLastSuccessAt = DateTime.now();
+        deriveLastSuccessDayCount = scored;
+      } else if (passError != null) {
+        deriveLastError = passError;
+      }
       TelemetryService.instance.breadcrumb('derive: $mode done');
       // A drain can bank band coverage and a day can have rolled over since the
       // last read — both change which source owns today's steps.
@@ -1559,7 +1749,7 @@ class AppState extends ChangeNotifier {
       // Health / Health Connect AS SOON as they're computed — runs on BOTH the
       // light (every drain) and heavy passes, not only on finalize. Idempotent
       // (delete-then-write), best-effort, never throws into the BLE/derive path.
-      if (healthSyncEnabled) {
+      if (healthSyncEnabled && _manualSync == null) {
         unawaited(() async {
           try {
             final n = await _runHealthExport();
@@ -1578,13 +1768,24 @@ class AppState extends ChangeNotifier {
       }
       if (heavy) unawaited(_maybeReclaimDiskSpace());
     } catch (e, st) {
+      deriveLastError = '$e';
       _log('[derive] post-drain failed: $e');
       // Was silently swallowed before — this is a real pipeline failure
       // (derive/health-export/etc.) that Firebase never saw. Non-fatal, not
       // fatal: the app keeps running, but this is worth knowing about.
-      TelemetryService.instance.recordNonFatal(e, st, reason: 'post_drain_failed');
+      TelemetryService.instance.recordNonFatal(
+        e,
+        st,
+        reason: 'post_drain_failed',
+      );
+      notifyListeners();
+      rethrow;
     } finally {
+      deriveProgressDay = null;
+      deriveProgressIndex = 0;
+      deriveProgressTotal = 0;
       TelemetryService.instance.setContext('derive_active', false);
+      notifyListeners();
     }
   }
 
@@ -1929,9 +2130,12 @@ class AppState extends ChangeNotifier {
       // (NotificationService.schedulableIds): a nudge with no off switch was
       // refused there, and had never once fired.
       if (!(await NotificationPrefs.load()).movementEnabled) return;
-      await NotificationService.instance.cancel(NotificationService.idStillness);
-      final at =
-          DateTime.fromMillisecondsSinceEpoch(nowMs).add(const Duration(hours: 2));
+      await NotificationService.instance.cancel(
+        NotificationService.idStillness,
+      );
+      final at = DateTime.fromMillisecondsSinceEpoch(
+        nowMs,
+      ).add(const Duration(hours: 2));
       if (at.hour < 9 || at.hour >= 21) return; // would land outside daytime
       await NotificationService.instance.scheduleOnce(
         id: NotificationService.idStillness,
@@ -1953,6 +2157,40 @@ class AppState extends ChangeNotifier {
   /// Human-readable progress for the Re-analyze button, e.g. "Analyzing 3/12".
   /// Empty when idle. Updated per-day as the sweep advances.
   String reanalyzeProgress = '';
+
+  /// Runs heavy scoring NOW — bypasses the derive job queue and capture gates.
+  /// Use when UI shows "Analysis queued" forever but substrate is on disk.
+  Future<String> forceScoreSavedData({bool fullRestage = false}) async {
+    if (reanalyzing || deriving) {
+      return 'Scoring is already running — leave this tab open.';
+    }
+    final raw = await LocalDb.rawStats();
+    final decoded = (raw['decoded_onehz'] as num?)?.toInt() ?? 0;
+    if (decoded <= 0) {
+      return 'No decoded band data to score yet — sync the strap first.';
+    }
+    if (fullRestage) {
+      final n = await reanalyzeAll();
+      return n > 0
+          ? 'Re-analyzed $n day${n == 1 ? '' : 's'}.'
+          : 'Re-analyze finished but scored 0 days — open Sync details for errors.';
+    }
+    deriveLastError = null;
+    notifyListeners();
+    _log('[pipeline] FORCE heavy derive ($decoded decoded rows)');
+    await _afterDrain(heavy: true);
+    final scored = await LocalDb.countDerivedDays();
+    if (scored > 0) {
+      await LocalDb.refreshComputeFreshness();
+      bumpInsights();
+      notifyListeners();
+      return 'Scored $scored day(s) on disk. Home should refresh in a moment.';
+    }
+    if (deriveLastError != null) {
+      return deriveLastError!;
+    }
+    return 'Derive pass finished but no days were scored — check Sync details.';
+  }
 
   /// User-initiated "Re-analyze data": force-derive EVERY day that has raw,
   /// ignoring the derived cursor, then refresh the UI. Returns the number of days
@@ -2133,6 +2371,7 @@ class AppState extends ChangeNotifier {
       }
       notifyListeners();
       _deriveScheduler.markStoredData();
+      kickScoringPipeline();
     }());
   }
 
@@ -2193,7 +2432,11 @@ class AppState extends ChangeNotifier {
       await _initSteps();
     } catch (e, st) {
       _log('[init] FAILED: $e');
-      TelemetryService.instance.recordNonFatal(e, st, reason: 'app_init_failed');
+      TelemetryService.instance.recordNonFatal(
+        e,
+        st,
+        reason: 'app_init_failed',
+      );
       // A throw AFTER `initialized` is a late, non-fatal step (the background
       // BLE arm at the tail) — the shell is already usable, so it must not
       // throw the user onto an error screen.
@@ -2221,9 +2464,23 @@ class AppState extends ChangeNotifier {
     // every record commitSyncBatch durably persists, decoded_onehz-eligible
     // or not, so it's the honest frontier (same one RecordGate/backfill
     // policies already trust).
-    _lastRecTs =
-        await LocalDb.getCursorInt('rec_ts_hw') ?? lastSynced?.tsEpoch;
+    _lastRecTs = await LocalDb.getCursorInt('rec_ts_hw') ?? lastSynced?.tsEpoch;
     await LocalDb.refreshComputeFreshness();
+    // A browser reopen must show saved history even when the previous tab
+    // closed before analysis had completed.  Leave already-derived history
+    // alone, but resume only the missing portion of the local backlog.
+    final raw = await LocalDb.rawStats();
+    final unscored = await LocalDb.unscoredDecodedDays(kAlgoVersion);
+    final derivedDays = await LocalDb.countDerivedDays();
+    final legacySamples = (raw['legacy_samples'] as num?)?.toInt() ?? 0;
+    if (shouldDeriveSavedDataOnStartup(
+      isWeb: kIsWeb,
+      unscoredDays: unscored.length,
+      derivedDays: derivedDays,
+      legacySampleRows: legacySamples,
+    )) {
+      _scheduleStartupDerive();
+    }
     final alarmPrefs = await SharedPreferences.getInstance();
     _savedAlarm = alarmPrefs.getInt('alarm_epoch');
     // Seed the confirmation machine from what the last session (foreground OR
@@ -2253,6 +2510,7 @@ class AppState extends ChangeNotifier {
     unawaited(_reconcileOrphanedLiveWorkout());
     initialized = true;
     notifyListeners();
+    _manualSyncRequests.initializationFinished(() => unawaited(syncNow()));
     // Companion (anonymous telemetry + health-data contribution) — best-effort,
     // OFF the critical path so it can never block/break boot. Guarded internally.
     unawaited(_initCompanion());
@@ -2272,20 +2530,30 @@ class AppState extends ChangeNotifier {
     if (Prefs.getBool(Prefs.kAskAddPendingKey, false)) {
       await _provisionAdditionalAccessory();
     }
-    if (isPaired) {
+    // Native platforms can restore a saved device through the OS. In Chrome,
+    // the saved id is not enough to recreate the page-scoped device object: a
+    // launch only manufactures a failed first connection before the real
+    // chooser flow. Wait for the one explicit Sync action on web instead.
+    if (isPaired &&
+        canResumePairedSession(
+          isWeb: kIsWeb,
+          selectedInThisPage: _webBandSelectedThisPage,
+        )) {
       if (_background) {
         _keepAlive = true;
         _startReconnectSupervisor();
-        if (Platform.isAndroid) EdgeTracking.start();
-        if (Platform.isIOS) {
+        if (!kIsWeb && Platform.isAndroid) EdgeTracking.start();
+        if (!kIsWeb && Platform.isIOS) {
           IosBleRestore.foregroundActive = true;
           IosBleRestore.arm(paired!.remoteId);
         }
         _log('===== BACKGROUND SESSION START =====');
         try {
           await _ensureForegroundLease();
-          if (await engine.connectToRemoteId(paired!.remoteId,
-              generationHint: paired!.generation)) {
+          if (await engine.connectToRemoteId(
+            paired!.remoteId,
+            generationHint: paired!.generation,
+          )) {
             // A process kill followed by an iOS BLE-restore relaunch lands
             // HERE, not in openSession() — this is the primary case the live
             // step checkpoint exists for, so recovery has to run on this path
@@ -2297,7 +2565,7 @@ class AppState extends ChangeNotifier {
             // a pending disable let its trailing OFF writes kill what we just
             // armed.
             await _settleBgLiveDowngrade();
-            if (Platform.isIOS && !engine.liveEnabled) {
+            if (!kIsWeb && Platform.isIOS && !engine.liveEnabled) {
               // A background cold-launch connects with NO stream armed, and
               // _maybeDowngradeLiveForBackground no-ops when live is already
               // off — but on iOS zero inbound traffic can stall the suspended
@@ -2341,7 +2609,7 @@ class AppState extends ChangeNotifier {
   bool _taskerBuzzCheckInFlight = false;
 
   Future<void> _checkPendingTaskerBuzz() async {
-    if (!Platform.isAndroid) return;
+    if (kIsWeb || !Platform.isAndroid) return;
     if (_taskerBuzzCheckInFlight) return;
     _taskerBuzzCheckInFlight = true;
     try {
@@ -2362,11 +2630,15 @@ class AppState extends ChangeNotifier {
         const Duration(seconds: 20),
       );
       if (!connected) {
-        _log('[tasker] pending buzz (pattern=$pattern) still queued — '
-            'no connection within 20s, will retry on the next reconnect');
+        _log(
+          '[tasker] pending buzz (pattern=$pattern) still queued — '
+          'no connection within 20s, will retry on the next reconnect',
+        );
         return;
       }
-      _log('[tasker] consuming pending buzz (pattern=$pattern) from headless intent');
+      _log(
+        '[tasker] consuming pending buzz (pattern=$pattern) from headless intent',
+      );
       await engine.buzzPattern(pattern);
       await TaskerBridge.clearPendingBuzz();
     } finally {
@@ -2404,10 +2676,7 @@ class AppState extends ChangeNotifier {
       // reads the service and says. That also means no `HrsLink.mintDeviceId`
       // call is possible yet (its prefix IS the family), so the row keeps a
       // provisional id.
-      await LocalDb.upsertDevice(
-        id: 'whoop:$remoteId',
-        remoteId: remoteId,
-      );
+      await LocalDb.upsertDevice(id: 'whoop:$remoteId', remoteId: remoteId);
     } catch (e) {
       debugPrint('[ask] additional accessory not provisioned: $e');
       // The restore central is gone at this point if the picker threw after the
@@ -2468,7 +2737,10 @@ class AppState extends ChangeNotifier {
       } else if (meds.defs != null) {
         final instants = <DateTime>[];
         for (final s in NotificationCenter.medPromptSlots(
-            prefs, meds.defs!, meds.doses)) {
+          prefs,
+          meds.defs!,
+          meds.doses,
+        )) {
           final at = NotificationCenter.medSlotInstant(s);
           if (at != null) instants.add(at);
         }
@@ -2498,7 +2770,7 @@ class AppState extends ChangeNotifier {
   /// hang off it — check-in, wind-down, nightly sweep, weekly lookback — and
   /// a second copy of this parse is a second thing to get wrong.
   Future<({double? bedtimeMin, List<Map<String, dynamic>> recent})>
-      _readCrossdaySummary() async {
+  _readCrossdaySummary() async {
     try {
       final cd = await LocalDb.baseline('crossday');
       final m = cd?['payload_json'];
@@ -2511,8 +2783,8 @@ class AppState extends ChangeNotifier {
       }
       final bt = (j['sleep_coach'] as Map?)?['bedtime'];
       final v = bt is Map ? bt['value'] : null;
-      final bedtime =
-          (v is Map ? (v['bedtime_min_of_day'] as num?) : null)?.toDouble();
+      final bedtime = (v is Map ? (v['bedtime_min_of_day'] as num?) : null)
+          ?.toDouble();
       // Same rows `DerivationEngine._runNotifications` consumes for the daily
       // exception — {date, rhr, unsettled, illness, anomaly, temp}.
       final rawRecent = j['recent'];
@@ -2543,7 +2815,8 @@ class AppState extends ChangeNotifier {
   Future<bool?> _checkInDoneToday() async {
     try {
       return NotificationCenter.checkInDone(
-          await LocalDb.journalMetricsForDay(todayLabel()));
+        await LocalDb.journalMetricsForDay(todayLabel()),
+      );
     } catch (_) {
       return null;
     }
@@ -2557,8 +2830,10 @@ class AppState extends ChangeNotifier {
   /// medications". The scheduler cancels the armed doses on the second and
   /// preserves them on the first; returning `[]` for a failed read handed it
   /// the wrong one of those.
-  Future<({List<MedDef>? defs, Map<String, Map<int, Map<String, Object?>>> doses})>
-      _medScheduleToday(NotificationPrefs prefs) async {
+  Future<
+    ({List<MedDef>? defs, Map<String, Map<int, Map<String, Object?>>> doses})
+  >
+  _medScheduleToday(NotificationPrefs prefs) async {
     const empty = <String, Map<int, Map<String, Object?>>>{};
     if (!prefs.medsEnabled) return (defs: null, doses: empty);
     try {
@@ -2599,8 +2874,9 @@ class AppState extends ChangeNotifier {
     }
     _lastSweepScanMs = at.millisecondsSinceEpoch;
     try {
-      _sweepHeadline =
-          sweepHeadline(sweepFindings(await collectSweepSeries(r, at)));
+      _sweepHeadline = sweepHeadline(
+        sweepFindings(await collectSweepSeries(r, at)),
+      );
     } catch (e) {
       _log('[ai] sweep scan skipped: $e');
     }
@@ -2683,13 +2959,13 @@ class AppState extends ChangeNotifier {
     // HR-only so the high-rate raw flood can't starve the periodic R24 offloads
     // while backgrounded. Full live is restored on foreground reclaim.
     _maybeDowngradeLiveForBackground();
-    if (Platform.isAndroid) {
+    if (!kIsWeb && Platform.isAndroid) {
       // Android: ensure the Edge Tracking foreground service is up (idempotent) so the
       // process + live connection survive backgrounding. The service IS the keep-alive.
       EdgeTracking.start();
       return;
     }
-    if (!Platform.isIOS) return;
+    if (kIsWeb || !Platform.isIOS) return;
     if (engine.isConnected) {
       IosBleRestore.foregroundActive =
           true; // "app owns the band" — don't let restore compete
@@ -2747,7 +3023,7 @@ class AppState extends ChangeNotifier {
   void _maybeDowngradeLiveForBackground() {
     if (!engine.isConnected || !engine.liveEnabled) return;
     if (_hasLiveConsumer) return;
-    _bgLiveDowngrade = Platform.isAndroid
+    _bgLiveDowngrade = !kIsWeb && Platform.isAndroid
         ? engine.disableLiveStreams()
         : engine.enableHrOnlyLive();
     unawaited(_bgLiveDowngrade!);
@@ -2762,8 +3038,10 @@ class AppState extends ChangeNotifier {
       final pending = _bgLiveDowngrade!;
       try {
         await pending;
-      } catch (_) {/* a failed downgrade still cleared its flags or didn't;
-                       either way the reclaim re-reads live state fresh */}
+      } catch (_) {
+        /* a failed downgrade still cleared its flags or didn't;
+                       either way the reclaim re-reads live state fresh */
+      }
       // Only clear when no NEWER downgrade replaced it while we awaited.
       if (identical(_bgLiveDowngrade, pending)) _bgLiveDowngrade = null;
     }
@@ -2779,7 +3057,7 @@ class AppState extends ChangeNotifier {
   /// nothing armed to replace it — i.e. NOTHING left watching for the band at all,
   /// which is indistinguishable from "never tries to reconnect" from the outside.
   Future<void> _armRecovery() async {
-    if (!Platform.isIOS || paired == null) return;
+    if (kIsWeb || !Platform.isIOS || paired == null) return;
     await IosBleRestore.armRecoveryNow(paired!.remoteId);
   }
 
@@ -2978,7 +3256,7 @@ class AppState extends ChangeNotifier {
       final rate = hz == null
           ? ''
           : ' (${hz.toStringAsFixed(0)} Hz, needs '
-              '${kMinLiveSampleRateHz.toStringAsFixed(0)})';
+                '${kMinLiveSampleRateHz.toStringAsFixed(0)})';
       return 'The strap sent motion too slowly to count steps$rate.';
     }
     return null;
@@ -3364,8 +3642,10 @@ class AppState extends ChangeNotifier {
       if (recovered == 0) {
         _log('[steps] orphan checkpoint already banked — not re-adding');
       } else {
-        _log('[steps] recovered $recovered orphaned step(s) '
-            'from a killed session');
+        _log(
+          '[steps] recovered $recovered orphaned step(s) '
+          'from a killed session',
+        );
       }
     } catch (e) {
       _log('[steps] orphan recovery skipped: $e');
@@ -3462,7 +3742,9 @@ class AppState extends ChangeNotifier {
   /// violation (see the ungated-Duration rule) and a trace that resets every
   /// time the screen is opened. The engine already pushes state at about 1 Hz
   /// while streaming, so appending here is the natural sampling point.
-  static const int liveHrTraceMax = 90;
+  // Keep fifteen minutes of foreground live HR at the nominal ~1 Hz stream
+  // rate.  This is still RAM-only; it is not a promise of all-day history.
+  static const int liveHrTraceMax = 900;
 
   /// A RECORD PER SAMPLE, not a bare bpm. Two devices streaming at once is two
   /// signals, and a flat `List<int>` drew them as one line with one headline
@@ -3485,13 +3767,51 @@ class AppState extends ChangeNotifier {
   List<int> liveHrTrace([String? deviceId]) {
     final id = deviceId ?? liveHrDeviceId;
     if (id == null) return const [];
-    return [for (final e in _liveHrTrace) if (e.deviceId == id) e.hr];
+    return [
+      for (final e in _liveHrTrace)
+        if (e.deviceId == id) e.hr,
+    ];
+  }
+
+  /// Timestamped variant for range-aware charts. Timestamps are epoch
+  /// milliseconds from the BLE delivery event; callers must still describe
+  /// this as foreground/live data, not a persisted physiological history.
+  List<({int at, int hr})> liveHrTraceSamples([String? deviceId]) {
+    final id = deviceId ?? liveHrDeviceId;
+    if (id == null) return const [];
+    return [
+      for (final e in _liveHrTrace)
+        if (e.deviceId == id) (at: e.at, hr: e.hr),
+    ];
+  }
+
+  /// Live foreground samples plus stored 1 Hz band HR for chart windows longer
+  /// than the RAM buffer holds. Stored rows come from `decoded_onehz` (typically
+  /// a few days on device).
+  Future<List<({int at, int hr})>> liveHrWindowSamples(
+    Duration window, {
+    String? deviceId,
+  }) async {
+    final now = DateTime.now();
+    final foreground = liveHrTraceSamples(deviceId);
+    if (window <= const Duration(minutes: 15)) {
+      return selectLiveHrWindowSamples(foreground, now: now, window: window);
+    }
+    final fromSec = now.subtract(window).millisecondsSinceEpoch ~/ 1000;
+    final toSec = now.millisecondsSinceEpoch ~/ 1000;
+    final stored = await LocalDb.hrSamplesInRange(fromSec, toSec);
+    return mergeLiveHrWindow(
+      foreground: foreground,
+      storedSec: stored,
+      now: now,
+      window: window,
+    );
   }
 
   /// Bumped on every appended sample. A `select` on the trace's LENGTH stops
   /// firing the moment the buffer is full — length is pinned at
   /// [liveHrTraceMax] from then on — so a card watching length would draw the
-  /// first 90 readings and then freeze while the numbers kept arriving. This is
+  /// first readings and then freeze while the numbers kept arriving. This is
   /// the thing that actually changes.
   int liveHrTraceRev = 0;
 
@@ -3503,7 +3823,8 @@ class AppState extends ChangeNotifier {
   bool _isStreaming(String id) {
     final at = _liveHrTraceAt[id];
     return at != null &&
-        DateTime.now().millisecondsSinceEpoch - at <= liveHrMaxAge.inMilliseconds;
+        DateTime.now().millisecondsSinceEpoch - at <=
+            liveHrMaxAge.inMilliseconds;
   }
 
   /// THE DEVICE WHOSE LIVE TRACE IS SHOWN, or null when nothing is streaming.
@@ -3571,7 +3892,7 @@ class AppState extends ChangeNotifier {
     _liveHrTrace.add((at: at, hr: hr, deviceId: deviceId));
     // The cap is PER DEVICE, so a second band cannot evict the first band's
     // trace by streaming faster.
-    // ponytail: reverse scan is O(n) at n <= 90 * devices, once per
+    // ponytail: reverse scan is O(n) at n <= liveHrTraceMax * devices, once per
     // delivered reading (~1 Hz). A per-device ring buffer is the upgrade if
     // a device count ever makes that matter, which two bands does not.
     var n = 0;
@@ -3720,8 +4041,13 @@ class AppState extends ChangeNotifier {
     final healed = healedPairing(paired, s.serial);
     if (healed != null) {
       paired = healed;
-      unawaited(PairedDevice.save(healed.remoteId, healed.serial,
-          generation: s.generation));
+      unawaited(
+        PairedDevice.save(
+          healed.remoteId,
+          healed.serial,
+          generation: s.generation,
+        ),
+      );
     }
     // Pin the discovered generation onto the pairing record (HEAL ONLY — same
     // rule as the serial above: never CREATE a pairing here). A known-device
@@ -3731,10 +4057,10 @@ class AppState extends ChangeNotifier {
     if (p != null &&
         (s.generation == 'gen4' || s.generation == 'gen5') &&
         s.generation != p.generation) {
-      paired =
-          PairedDevice(p.remoteId, p.serial, generation: s.generation);
+      paired = PairedDevice(p.remoteId, p.serial, generation: s.generation);
       unawaited(
-          PairedDevice.save(p.remoteId, p.serial, generation: s.generation));
+        PairedDevice.save(p.remoteId, p.serial, generation: s.generation),
+      );
     }
     // Keep the lock-screen Band Battery widget current — only when it changed.
     final battPct = roundedPct ?? -1;
@@ -3762,7 +4088,10 @@ class AppState extends ChangeNotifier {
       // paired band) onto the next session's chart as one continuous line.
       // THIS device only — a second device's trace is a separate session.
       _clearLiveHrTrace(deviceId);
-      if (_keepAlive && isPaired && !_reconnecting && !device.autoReconnectPaused) {
+      if (_keepAlive &&
+          isPaired &&
+          !_reconnecting &&
+          !device.autoReconnectPaused) {
         _log('Connection dropped — reconnecting…');
         _stopBackfillTimer();
         if (_background) {
@@ -3861,13 +4190,17 @@ class AppState extends ChangeNotifier {
       case ReconnectSupervisorAction.none:
         return;
       case ReconnectSupervisorAction.start:
-        _log('[RECONNECT] supervisor: disconnected with no loop running — '
-            'starting one.');
+        _log(
+          '[RECONNECT] supervisor: disconnected with no loop running — '
+          'starting one.',
+        );
         unawaited(_reconnect());
       case ReconnectSupervisorAction.restartStale:
-        _log('[RECONNECT] supervisor: the current attempt has been running '
-            'since $_attemptStartedAt with no link — treating it as wedged '
-            'and starting a fresh loop.');
+        _log(
+          '[RECONNECT] supervisor: the current attempt has been running '
+          'since $_attemptStartedAt with no link — treating it as wedged '
+          'and starting a fresh loop.',
+        );
         _reconnecting = false;
         _attemptStartedAt = null;
         unawaited(_reconnect());
@@ -3920,12 +4253,16 @@ class AppState extends ChangeNotifier {
           _log('Wake-window refresh failed: $e');
         }
       }
-      _log('Periodic history refresh skipped — backgrounded; the engine\'s '
-          'floored 15-min backfill owns the offload.');
+      _log(
+        'Periodic history refresh skipped — backgrounded; the engine\'s '
+        'floored 15-min backfill owns the offload.',
+      );
       return;
     }
     if (_syncBurst != null) {
-      _log('Periodic history refresh skipped — a sync burst is already running.');
+      _log(
+        'Periodic history refresh skipped — a sync burst is already running.',
+      );
       return;
     }
     try {
@@ -3955,11 +4292,55 @@ class AppState extends ChangeNotifier {
   Future<SyncReport> _kickSyncBurst({required bool kickFirst}) {
     final existing = _syncBurst;
     if (existing != null) return existing;
-    final fut = _runSyncBurst(kickFirst: kickFirst).whenComplete(() {
-      _syncBurst = null;
-    });
+    final fut = _trackResume(_runSyncBurst(kickFirst: kickFirst)).whenComplete(
+      () {
+        _syncBurst = null;
+      },
+    );
     _syncBurst = fut;
     return fut;
+  }
+
+  /// Keep the sync status honest across an AUTOMATIC retry. After a sync that
+  /// failed or was cut short, the next burst (reconnect, periodic refresh,
+  /// foreground return) is that sync resuming: say so, and clear the old
+  /// failure once the band confirms it has handed everything over. A manual
+  /// sync reports its own stages, so this stays out of its way.
+  Future<SyncReport> _trackResume(Future<SyncReport> burst) async {
+    final resuming =
+        _manualSync == null &&
+        (manualSyncPhase == ManualSyncPhase.interrupted ||
+            manualSyncPhase == ManualSyncPhase.failed);
+    if (!resuming) return burst;
+    final before = manualSyncPhase;
+    manualSyncPhase = ManualSyncPhase.resuming;
+    notifyListeners();
+    ManualSyncPhase after = before;
+    try {
+      final report = await burst;
+      if (historyOutcome(complete: report.complete) ==
+          HistoryOutcome.complete) {
+        after = ManualSyncPhase.idle;
+      } else {
+        after = ManualSyncPhase.interrupted;
+        lastManualSyncResult = ManualSyncResult(
+          phase: ManualSyncPhase.interrupted,
+          records: report.records,
+          healthDays: 0,
+          message: interruptedSyncMessage(
+            records: report.records,
+            stillConnected: engine.isConnected,
+          ),
+        );
+      }
+      return report;
+    } finally {
+      // A manual sync that joined this burst owns the phase from here.
+      if (manualSyncPhase == ManualSyncPhase.resuming) {
+        manualSyncPhase = after;
+        notifyListeners();
+      }
+    }
   }
 
   Future<SyncReport> _runSyncBurst({
@@ -4021,7 +4402,15 @@ class AppState extends ChangeNotifier {
           strapNewest != null &&
           frontierAfter != null &&
           (strapNewest - frontierAfter) > 300;
-      last = report;
+      // The band does not always send HISTORY_COMPLETE when there was little or
+      // nothing to send. Holding everything it says it has is the same answer.
+      final caughtUp =
+          strapNewest != null && frontierAfter != null && !backlogRemains;
+      last = SyncReport(
+        report.records,
+        report.batches,
+        report.complete || caughtUp,
+      );
       await LocalDb.upsertSyncLedgerEntry(
         status: report.complete ? 'complete' : 'session_end',
         metaPatch: {
@@ -4098,6 +4487,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> pairWith(BluetoothDevice d, {String? serial}) async {
+    // The Web Bluetooth chooser returns the live, page-scoped
+    // BluetoothDevice object in the plugin. Mark it before `_persistPaired`
+    // opens the first session so this exact selection flows directly into
+    // connect — no second chooser and no stale-id reconnect attempt.
+    if (kIsWeb) _webBandSelectedThisPage = true;
     await _persistPaired(d.remoteId.str, serial);
   }
 
@@ -4112,8 +4506,11 @@ class AppState extends ChangeNotifier {
     // why `_onEngineState` stamps it too — this line alone would leave
     // `device.adapter_id` blank on every install that pairs once and never
     // re-pairs.
-    await PairedDevice.save(remoteId, serial ?? device.serial,
-        generation: device.generation);
+    await PairedDevice.save(
+      remoteId,
+      serial ?? device.serial,
+      generation: device.generation,
+    );
     paired = await PairedDevice.load();
     // Now that there's a band to alert about, ask for notification permission
     // (a natural moment; battery/charging alerts depend on it). Best-effort.
@@ -4162,6 +4559,7 @@ class AppState extends ChangeNotifier {
     await engine.disconnect();
     _releaseForegroundLease();
     await PairedDevice.clear();
+    _webBandSelectedThisPage = false;
     // Everything the old band told us about itself. The engine's DeviceState
     // lives as long as the process and the persisted strap name outlives even
     // that, so without both of these a re-pair — with a DIFFERENT band —
@@ -4183,6 +4581,14 @@ class AppState extends ChangeNotifier {
 
   // ── alarm + strap name (require a live connection) ──────────────────────────
   bool get isConnected => device.connection == 'connected';
+
+  /// Whether this app instance has the live Bluetooth handle needed to open
+  /// the saved band. Native platforms restore it through the OS; browsers only
+  /// have it after the user has selected the band in this loaded page.
+  bool get canOpenPairedSession => canResumePairedSession(
+    isWeb: kIsWeb,
+    selectedInThisPage: _webBandSelectedThisPage,
+  );
 
   /// How old a live HR reading may be and still be a reading of NOW.
   ///
@@ -4231,12 +4637,14 @@ class AppState extends ChangeNotifier {
     if (age > liveHrMaxAge.inMilliseconds) return null;
     return device.liveHr;
   }
+
   // The locally-set value is authoritative: the band has no independent alarm
   // source (its alarm is always what the app last wrote, and SET_ALARM is
   // HW-verified), while the GET_ALARM readback format is unconfirmed and was
   // clobbering the display (see the parked block in ble_engine._onDecoded).
   // device.alarmEpoch = this-session optimistic set; _savedAlarm = persisted.
   int? get alarmEpoch => device.alarmEpoch ?? _savedAlarm;
+
   /// The band's advertising name, LAST KNOWN when the link has not answered.
   ///
   /// `DeviceState.strapName` only exists after a connect and a GET round-trip,
@@ -4251,6 +4659,7 @@ class AppState extends ChangeNotifier {
     final saved = Prefs.getString(_kStrapName, '');
     return saved.isEmpty ? null : saved;
   }
+
   int? _savedAlarm;
 
   // ── weekly alarm schedule (replaces a single next-occurrence value) ────────
@@ -4264,8 +4673,9 @@ class AppState extends ChangeNotifier {
   Future<void> _loadAlarmSchedule() async {
     try {
       final rows = await LocalDb.alarmScheduleRows();
-      _schedule = fillDefaultAlarmSchedule(
-          [for (final r in rows) AlarmScheduleEntry.fromRow(r)]);
+      _schedule = fillDefaultAlarmSchedule([
+        for (final r in rows) AlarmScheduleEntry.fromRow(r),
+      ]);
     } catch (e) {
       _log('[alarm] schedule load failed: $e');
     }
@@ -4306,13 +4716,13 @@ class AppState extends ChangeNotifier {
     final current = _schedule.firstWhere(
       (e) => e.weekday == weekday,
       orElse: () => AlarmScheduleEntry(
-          weekday: weekday,
-          hour: defaultAlarmHour,
-          minute: defaultAlarmMinute,
-          enabled: false),
+        weekday: weekday,
+        hour: defaultAlarmHour,
+        minute: defaultAlarmMinute,
+        enabled: false,
+      ),
     );
-    final next =
-        current.copyWith(hour: hour, minute: minute, enabled: enabled);
+    final next = current.copyWith(hour: hour, minute: minute, enabled: enabled);
     await LocalDb.setAlarmScheduleDay(
       weekday: next.weekday,
       hour: next.hour,
@@ -4521,20 +4931,25 @@ class AppState extends ChangeNotifier {
   Future<void> _notifyAlarmLatchFailed(int epoch) async {
     try {
       final prefs = await NotificationPrefs.load();
-      if (!alarmLatchFailed(_alarm, epoch,
-          enabled: prefs.alarmLatchFailedEnabled)) {
+      if (!alarmLatchFailed(
+        _alarm,
+        epoch,
+        enabled: prefs.alarmLatchFailedEnabled,
+      )) {
         return;
       }
-      await NotificationCenter.instance.emit(NotificationEvent(
-        dedupeKey: 'alarm_latch_failed:$epoch',
-        category: NotifCategory.device,
-        priority: NotifPriority.critical,
-        title: 'Alarm not confirmed',
-        body: 'The band did not confirm this alarm — check the strap.',
-        date: todayLabel(),
-        route: kRouteAlarm,
-        osId: NotificationService.idAlarmLatchFailed,
-      ));
+      await NotificationCenter.instance.emit(
+        NotificationEvent(
+          dedupeKey: 'alarm_latch_failed:$epoch',
+          category: NotifCategory.device,
+          priority: NotifPriority.critical,
+          title: 'Alarm not confirmed',
+          body: 'The band did not confirm this alarm — check the strap.',
+          date: todayLabel(),
+          route: kRouteAlarm,
+          osId: NotificationService.idAlarmLatchFailed,
+        ),
+      );
     } catch (e) {
       _log('[alarm] latch-failure notification skipped: $e');
     }
@@ -4650,15 +5065,17 @@ class AppState extends ChangeNotifier {
 
   Future<void> _notifyAlarmFired() async {
     try {
-      await NotificationCenter.instance.emit(NotificationEvent(
-        dedupeKey: 'alarm_fired:${_alarm.firedAt ?? 0}',
-        category: NotifCategory.reminders,
-        priority: NotifPriority.critical,
-        title: 'Alarm',
-        body: 'Your strap alarm just fired.',
-        date: todayLabel(),
-        route: '/today',
-      ));
+      await NotificationCenter.instance.emit(
+        NotificationEvent(
+          dedupeKey: 'alarm_fired:${_alarm.firedAt ?? 0}',
+          category: NotifCategory.reminders,
+          priority: NotifPriority.critical,
+          title: 'Alarm',
+          body: 'Your strap alarm just fired.',
+          date: todayLabel(),
+          route: '/today',
+        ),
+      );
     } catch (e) {
       _log('[alarm] fired-notification skipped: $e');
     }
@@ -4675,6 +5092,14 @@ class AppState extends ChangeNotifier {
   // ── session: drain history, go live, stay connected ──────────────────────────
   Future<void> openSession() async {
     if (busy || paired == null) return;
+    if (!canOpenPairedSession) {
+      // A browser reload used to attempt to connect using only the persisted
+      // remote id. The web plugin has no corresponding live device object, so
+      // it failed and sent people through the chooser a second time. Home
+      // routes the next explicit Sync tap to the single pairing flow instead.
+      _log('Web session needs one Chrome device selection before connecting.');
+      return;
+    }
     BandOwnership.markForegroundIntent(true);
     _log('[OWNERSHIP] foreground intent on (${BandOwnership.debugState})');
     // Returning to the foreground with the connection still alive (kept during
@@ -4731,6 +5156,7 @@ class AppState extends ChangeNotifier {
         // just opened the app — pull the flash backlog now. Floored at 90 s
         // (BackfillTrigger.foreground) so rapid app switching can't hammer the
         // strap. Non-blocking; single-flight via _kickSyncBurst.
+        unawaited(_kickStartupDeriveIfNeeded());
         unawaited(foregroundCatchUp());
         _startBackfillTimer();
         return;
@@ -4778,8 +5204,10 @@ class AppState extends ChangeNotifier {
       // link is not up (blocker, bond refusal, repair, quarantine…) and says so
       // through `engine.bandStatus`, which every surface renders. A second,
       // staler sentence stored beside it could only disagree with it.
-      if (!await engine.connectToRemoteId(band.remoteId,
-          generationHint: band.generation)) {
+      if (!await engine.connectToRemoteId(
+        band.remoteId,
+        generationHint: band.generation,
+      )) {
         _log('Session start: could not reach the band.');
         return;
       }
@@ -4811,23 +5239,28 @@ class AppState extends ChangeNotifier {
       _resetLivePedometer(); // fresh live step count for this connected session
       await engine.enableLiveStreams();
       unawaited(
-        _kickSyncBurst(kickFirst: false).then((report) async {
-          _log(
-            'Backlog drained: ${report.records} records in ${report.batches} '
-            'batches (${report.complete ? "complete" : "stopped early"}).',
-          );
-          // Re-evaluate the high-frequency wake window now the backlog landed.
-          await _refreshHighFreqWakeWindow();
-          // Re-arm the weekly schedule now the sync completed (Feature 1: "on
-          // every successful connect AND after each sync").
-          await _armNextAlarmOccurrence();
-          // The whole backlog landed → heavy foreground finalize (full sleep
-          // staging + 24-h spectra over every stale day).
-          _deriveScheduler.requestHeavy();
-          notifyListeners();
-        }).catchError((Object e) {
-          _log('Background sync burst failed: $e');
-        }),
+        _kickSyncBurst(kickFirst: false)
+            .then((report) async {
+              _log(
+                'Backlog drained: ${report.records} records in ${report.batches} '
+                'batches (${report.complete ? "complete" : "stopped early"}).',
+              );
+              // Re-evaluate the high-frequency wake window now the backlog landed.
+              await _refreshHighFreqWakeWindow();
+              // Re-arm the weekly schedule now the sync completed (Feature 1: "on
+              // every successful connect AND after each sync").
+              await _armNextAlarmOccurrence();
+              // The whole backlog landed → heavy foreground finalize (full sleep
+              // staging + 24-h spectra over every stale day). A manual sync
+              // awaits and runs this stage itself so it can report an honest
+              // Processing → Apple Health result rather than declaring victory
+              // while work is still queued.
+              if (_manualSync == null) _deriveScheduler.requestHeavy();
+              notifyListeners();
+            })
+            .catchError((Object e) {
+              _log('Background sync burst failed: $e');
+            }),
       );
       _startBackfillTimer();
     } catch (e) {
@@ -4888,104 +5321,115 @@ class AppState extends ChangeNotifier {
         // ever cleared it — the band never reconnected until the user forgot
         // and re-paired it. A failed attempt is now just a failed attempt.
         try {
-        // ANDROID OS-MANAGED FALLBACK: once direct attempts keep failing — or
-        // while backgrounded, where the process can be frozen between our Dart
-        // backoff timers — arm a flutter_blue_plus autoConnect pending connect
-        // instead. The OS bluetooth stack then completes the link whenever the
-        // band reappears, with no polling from us; the normal setup path runs
-        // right after. iOS is excluded: the native restore central
-        // (IosBleRestore, armed from _onEngineState) already holds a
-        // no-timeout pending connect there, and a second competing pending
-        // connect from Dart would fight it for the peripheral.
-        final osPending = Platform.isAndroid &&
-            (_background || attempt > _directAttemptsBeforeOsFallback);
-        if (osPending) {
-          connected = await engine.waitForOsAutoConnect(
-            paired!.remoteId,
-            keepWaiting: () => _keepAlive && !engine.isConnected,
-          );
-          if (connected && _keepAlive) {
-            // Mark band ownership before the actual GATT setup so a headless
-            // wake can't fight this reconnect for the peripheral.
-            await _ensureForegroundLease();
-            connected = await engine.connectToRemoteId(paired!.remoteId,
-              generationHint: paired!.generation);
-          } else {
-            connected = false;
-          }
-        } else {
-          await Future.delayed(engine.reconnectDelay(attempt));
-          if (!_keepAlive) break;
-          await _ensureForegroundLease();
-          connected = await engine.connectToRemoteId(paired!.remoteId,
-              generationHint: paired!.generation);
-        }
-        if (connected) {
-          // Reclaim the band from the iOS restore central so it stops competing.
-          if (Platform.isIOS) {
-            IosBleRestore.foregroundActive = true;
-            await IosBleRestore.setOwnsBand(true);
-          }
-          EdgeTracking.start(); // ensure the Android foreground service is up too
-          // Arm the strap's high-frequency sync window when a wake alarm is
-          // near (denser flushes ahead of the alarm).
-          await _refreshHighFreqWakeWindow();
-          // Compute + arm the next weekly-schedule occurrence on every
-          // successful (re)connect — see _armNextAlarmOccurrence.
-          await _armNextAlarmOccurrence();
-          // Live streams come up promptly; the FULL drain (no short timeout —
-          // the ENTIRE offline backlog the band flashed while out of range)
-          // runs concurrently, single-flight, exactly as in openSession.
-          // Background reconnect with no live consumer: Android leaves live
-          // fully OFF (the FGS keeps the process alive; the 1 Hz stream has no
-          // consumer — see _maybeDowngradeLiveForBackground); iOS arms HR-only
-          // (the inbound notification keeps the suspended process schedulable).
-          await _settleBgLiveDowngrade();
-          if (_background && !_hasLiveConsumer) {
-            if (!Platform.isAndroid) {
-              await engine.enableHrOnlyLive();
+          // ANDROID OS-MANAGED FALLBACK: once direct attempts keep failing — or
+          // while backgrounded, where the process can be frozen between our Dart
+          // backoff timers — arm a flutter_blue_plus autoConnect pending connect
+          // instead. The OS bluetooth stack then completes the link whenever the
+          // band reappears, with no polling from us; the normal setup path runs
+          // right after. iOS is excluded: the native restore central
+          // (IosBleRestore, armed from _onEngineState) already holds a
+          // no-timeout pending connect there, and a second competing pending
+          // connect from Dart would fight it for the peripheral.
+          final osPending =
+              !kIsWeb &&
+              Platform.isAndroid &&
+              (_background || attempt > _directAttemptsBeforeOsFallback);
+          if (osPending) {
+            connected = await engine.waitForOsAutoConnect(
+              paired!.remoteId,
+              keepWaiting: () => _keepAlive && !engine.isConnected,
+            );
+            if (connected && _keepAlive) {
+              // Mark band ownership before the actual GATT setup so a headless
+              // wake can't fight this reconnect for the peripheral.
+              await _ensureForegroundLease();
+              connected = await engine.connectToRemoteId(
+                paired!.remoteId,
+                generationHint: paired!.generation,
+              );
+            } else {
+              connected = false;
             }
           } else {
-            await engine.enableLiveStreams();
+            await Future.delayed(engine.reconnectDelay(attempt));
+            if (!_keepAlive) break;
+            await _ensureForegroundLease();
+            connected = await engine.connectToRemoteId(
+              paired!.remoteId,
+              generationHint: paired!.generation,
+            );
           }
-          _resetLivePedometer();
-          await engine.getBattery();
-          await engine.getStrapName();
-          // Alarm display comes from the locally-set/persisted value; the
-          // GET_ALARM readback is parked (unconfirmed format) — see ble_engine.
-          _log('Reconnected — live on; draining backlog in background.');
-          unawaited(
-            _kickSyncBurst(kickFirst: false).then((report) async {
-              _log('Reconnect backlog drained: ${report.records} records.');
-              // Re-evaluate the high-frequency wake window now the backlog
-              // landed.
-              await _refreshHighFreqWakeWindow();
-              // Re-arm the weekly schedule now the sync completed (Feature 1:
-              // "on every successful connect AND after each sync").
-              await _armNextAlarmOccurrence();
-              // Backlog (often an overnight gap) just landed → derive it.
-              // Backgrounded, a flappy link (routine arm-swing dropouts)
-              // reconnects many times an hour; each heavy pass spawns an
-              // isolate and re-stages the pending days, so throttle heavy to
-              // one per 30 min while backgrounded — the interim reconnects
-              // still get a light pass, and the foreground return finalizes
-              // with a real heavy anyway.
-              final now = DateTime.now();
-              final lastHeavy = _lastBackgroundHeavyAt;
-              if (_background &&
-                  lastHeavy != null &&
-                  now.difference(lastHeavy) < const Duration(minutes: 30)) {
-                _deriveScheduler.markStoredData();
-              } else {
-                if (_background) _lastBackgroundHeavyAt = now;
-                _deriveScheduler.requestHeavy();
+          if (connected) {
+            // Reclaim the band from the iOS restore central so it stops competing.
+            if (!kIsWeb && Platform.isIOS) {
+              IosBleRestore.foregroundActive = true;
+              await IosBleRestore.setOwnsBand(true);
+            }
+            EdgeTracking.start(); // ensure the Android foreground service is up too
+            // Arm the strap's high-frequency sync window when a wake alarm is
+            // near (denser flushes ahead of the alarm).
+            await _refreshHighFreqWakeWindow();
+            // Compute + arm the next weekly-schedule occurrence on every
+            // successful (re)connect — see _armNextAlarmOccurrence.
+            await _armNextAlarmOccurrence();
+            // Live streams come up promptly; the FULL drain (no short timeout —
+            // the ENTIRE offline backlog the band flashed while out of range)
+            // runs concurrently, single-flight, exactly as in openSession.
+            // Background reconnect with no live consumer: Android leaves live
+            // fully OFF (the FGS keeps the process alive; the 1 Hz stream has no
+            // consumer — see _maybeDowngradeLiveForBackground); iOS arms HR-only
+            // (the inbound notification keeps the suspended process schedulable).
+            await _settleBgLiveDowngrade();
+            if (_background && !_hasLiveConsumer) {
+              if (!kIsWeb && !Platform.isAndroid) {
+                await engine.enableHrOnlyLive();
               }
-              notifyListeners();
-            }).catchError((Object e) {
-              _log('Reconnect sync burst failed: $e');
-            }),
-          );
-          _startBackfillTimer();
+            } else {
+              await engine.enableLiveStreams();
+            }
+            _resetLivePedometer();
+            await engine.getBattery();
+            await engine.getStrapName();
+            // Alarm display comes from the locally-set/persisted value; the
+            // GET_ALARM readback is parked (unconfirmed format) — see ble_engine.
+            _log('Reconnected — live on; draining backlog in background.');
+            unawaited(
+              _kickSyncBurst(kickFirst: false)
+                  .then((report) async {
+                    _log(
+                      'Reconnect backlog drained: ${report.records} records.',
+                    );
+                    // Re-evaluate the high-frequency wake window now the backlog
+                    // landed.
+                    await _refreshHighFreqWakeWindow();
+                    // Re-arm the weekly schedule now the sync completed (Feature 1:
+                    // "on every successful connect AND after each sync").
+                    await _armNextAlarmOccurrence();
+                    // Backlog (often an overnight gap) just landed → derive it.
+                    // Backgrounded, a flappy link (routine arm-swing dropouts)
+                    // reconnects many times an hour; each heavy pass spawns an
+                    // isolate and re-stages the pending days, so throttle heavy to
+                    // one per 30 min while backgrounded — the interim reconnects
+                    // still get a light pass, and the foreground return finalizes
+                    // with a real heavy anyway.
+                    final now = DateTime.now();
+                    final lastHeavy = _lastBackgroundHeavyAt;
+                    if (_background &&
+                        lastHeavy != null &&
+                        now.difference(lastHeavy) <
+                            const Duration(minutes: 30)) {
+                      _deriveScheduler.markStoredData();
+                    } else {
+                      if (_background) _lastBackgroundHeavyAt = now;
+                      _deriveScheduler.requestHeavy();
+                    }
+                    notifyListeners();
+                  })
+                  .catchError((Object e) {
+                    _log('Reconnect sync burst failed: $e');
+                  }),
+            );
+            _startBackfillTimer();
             break;
           }
         } catch (e) {
@@ -5006,12 +5450,16 @@ class AppState extends ChangeNotifier {
         // replacement, which now owns the flags and the band claim. Clearing
         // them here would clobber the live loop's state and let the supervisor
         // start a third one.
-        _log('[RECONNECT] loop #$generation was superseded — leaving the '
-            'replacement\'s state alone.');
+        _log(
+          '[RECONNECT] loop #$generation was superseded — leaving the '
+          'replacement\'s state alone.',
+        );
       } else {
         if (!_keepAlive || device.autoReconnectPaused) {
           BandOwnership.markForegroundIntent(false);
-          _log('[OWNERSHIP] reconnect intent off (${BandOwnership.debugState})');
+          _log(
+            '[OWNERSHIP] reconnect intent off (${BandOwnership.debugState})',
+          );
         }
         _reconnecting = false;
         _attemptStartedAt = null;
@@ -5065,10 +5513,7 @@ class AppState extends ChangeNotifier {
   /// tries to reconnect").
   Future<void> foregroundCatchUp() async {
     if (!engine.isConnected) return;
-    if (isLinkStale(
-      engine.sinceLastRx,
-      liveStreamArmed: engine.liveEnabled,
-    )) {
+    if (isLinkStale(engine.sinceLastRx, liveStreamArmed: engine.liveEnabled)) {
       _log(
         'Foreground catch-up: no BLE data for ${engine.sinceLastRx.inSeconds}s '
         '— zombie link, forcing reconnect instead of a stale-link pull.',
@@ -5093,7 +5538,117 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> syncNow() => openSession();
+  /// Run the complete foreground sync pipeline used by the Sync now button and
+  /// the iOS "Sync PicoWhoop" App Shortcut: connect/reconnect, pull history,
+  /// derive sleep and overnight metrics, then immediately export the Apple
+  /// Health inputs when that integration is enabled.
+  ///
+  /// The regular connection path intentionally keeps its history burst
+  /// unawaited so live HR appears promptly. This explicit path joins that same
+  /// single-flight burst and then owns the heavy derive, making its status a
+  /// truthful completion result rather than a tap acknowledgement.
+  Future<ManualSyncResult> syncNow() {
+    final inFlight = _manualSync;
+    if (inFlight != null) return inFlight;
+    late final Future<ManualSyncResult> operation;
+    operation = _syncNowImpl().whenComplete(() {
+      if (identical(_manualSync, operation)) _manualSync = null;
+    });
+    _manualSync = operation;
+    return operation;
+  }
+
+  Future<ManualSyncResult> _syncNowImpl() async {
+    ManualSyncResult finish(
+      ManualSyncPhase phase, {
+      int records = 0,
+      int healthDays = 0,
+      String? message,
+    }) {
+      final result = ManualSyncResult(
+        phase: phase,
+        records: records,
+        healthDays: healthDays,
+        message: message,
+      );
+      manualSyncPhase = phase;
+      lastManualSyncResult = result;
+      notifyListeners();
+      return result;
+    }
+
+    if (paired == null) {
+      return finish(
+        ManualSyncPhase.failed,
+        message: 'No paired band. Pair your WHOOP Band, then try again.',
+      );
+    }
+    try {
+      manualSyncPhase = ManualSyncPhase.connecting;
+      lastManualSyncResult = null;
+      notifyListeners();
+      // Returning to the app already starts a session, and openSession() ignores
+      // a second caller. Wait for that attempt rather than reporting failure
+      // while it is still connecting.
+      await waitUntilIdle(
+        () => busy && !engine.isConnected,
+        what: 'Connecting to the band',
+        limit: const Duration(seconds: 90),
+      );
+      if (!engine.isConnected) await openSession();
+      if (!engine.isConnected) {
+        return finish(
+          ManualSyncPhase.failed,
+          message: engine.bandStatus.reason,
+        );
+      }
+
+      manualSyncPhase = ManualSyncPhase.downloading;
+      notifyListeners();
+      // Join the burst started by openSession, or explicitly request a fresh
+      // one when the existing live connection was already healthy.
+      final report = await _kickSyncBurst(kickFirst: true);
+
+      manualSyncPhase = ManualSyncPhase.processing;
+      notifyListeners();
+      // Score what arrived even when the download was cut short.
+      await _afterDrain(heavy: true).timeout(const Duration(minutes: 15));
+
+      var healthDays = 0;
+      if (healthSyncEnabled) {
+        manualSyncPhase = ManualSyncPhase.exporting;
+        notifyListeners();
+        // User initiated: bypass the normal 30-minute mutable-tail throttle so
+        // Bevel receives the freshly-derived sleep, HRV and RHR immediately.
+        healthDays = await healthSyncNow().timeout(const Duration(minutes: 10));
+      }
+      final health = !healthSyncEnabled
+          ? '$healthStoreName export is off.'
+          : healthDays > 0
+          ? '$healthStoreName was updated.'
+          : 'Nothing was written to $healthStoreName.';
+      if (historyOutcome(complete: report.complete) ==
+          HistoryOutcome.interrupted) {
+        return finish(
+          ManualSyncPhase.interrupted,
+          records: report.records,
+          healthDays: healthDays,
+          message:
+              '${interruptedSyncMessage(records: report.records, stillConnected: engine.isConnected)} '
+              '$health',
+        );
+      }
+      return finish(
+        ManualSyncPhase.complete,
+        records: report.records,
+        healthDays: healthDays,
+        message: 'Sync complete. $health',
+      );
+    } catch (e) {
+      _log('Manual sync failed: $e');
+      return finish(ManualSyncPhase.failed, message: '$e');
+    }
+  }
 
   Future<void> _refreshHighFreqWakeWindow() async {
     if (!engine.isConnected) return;
@@ -5155,6 +5710,11 @@ class AppState extends ChangeNotifier {
   /// the first frame this connection.
   DateTime? get lastDataAt => engine.lastRxAt;
 
+  /// A read-only snapshot of the live WHOOP history-transfer pipeline. These
+  /// are observed counters from the BLE engine, not a guessed percentage: the
+  /// band does not reliably advertise how much history remains.
+  Map<String, dynamic> get syncSnapshot => engine.offloadSnapshot;
+
   final SyncActivityWindow _syncActivity = SyncActivityWindow();
 
   /// Fires once when the activity window closes. `syncingNow` decays on
@@ -5185,21 +5745,91 @@ class AppState extends ChangeNotifier {
   bool get derivePending =>
       _deriveScheduler.pendingLight || _deriveScheduler.pendingHeavy;
 
+  /// True while the BLE engine is draining history — heavy derive is held so
+  /// web Chrome keeps receiving notifications.
+  bool get captureActive => _deriveScheduler.offloadActive;
+
   /// Records reached durable storage. Called from the durable-write callback —
   /// NOT inferred from a sync burst finishing, because `_onDataStored` has
   /// already advanced the frontier by then, so the burst's own "did the
   /// frontier move" test is false exactly when data has just landed.
+  /// Queue a heavy derive when substrate exists but today's derived snapshot is
+  /// not ready. Safe to call on every foreground return — the scheduler
+  /// coalesces duplicate jobs.
+  /// Queue derive after the first Home read on web — heavy work on the main
+  /// isolate was starving the DB read that paints cached day_result rows.
+  void _scheduleStartupDerive() {
+    if (kIsWeb) {
+      Future<void>.delayed(const Duration(milliseconds: 800), () {
+        unawaited(_kickStartupDeriveIfNeeded());
+      });
+    } else {
+      unawaited(_kickStartupDeriveIfNeeded());
+    }
+  }
+
+  Future<void> _kickStartupDeriveIfNeeded() async {
+    try {
+      final raw = await LocalDb.rawStats();
+      final decoded = (raw['decoded_onehz'] as num?)?.toInt() ?? 0;
+      final legacy = (raw['legacy_samples'] as num?)?.toInt() ?? 0;
+      if (decoded <= 0 && legacy <= 0) return;
+
+      // Do not wait for the strap to finish sharing — score whatever is already
+      // on disk. Heavy is coalesced; light is dropped when heavy is enqueued.
+      _log(
+        '[derive] startup — $decoded decoded row(s) on disk; queueing heavy '
+        '(sync may still be running)',
+      );
+      _deriveScheduler.requestHeavy();
+    } catch (e) {
+      _log('[derive] startup derive check failed: $e');
+    }
+  }
+
   void _markSyncActivity() {
     final now = DateTime.now().millisecondsSinceEpoch;
     _syncActivity.mark(now);
     _syncQuietTimer?.cancel();
-    _syncQuietTimer = Timer(
-      Duration(milliseconds: _syncActivity.windowMs),
-      () {
-        _syncQuietTimer = null;
-        notifyListeners();
-      },
-    );
+    _syncQuietTimer = Timer(Duration(milliseconds: _syncActivity.windowMs), () {
+      _syncQuietTimer = null;
+      notifyListeners();
+      kickScoringPipeline();
+    });
+  }
+
+  /// Substrate → `day_result`. Called after sync commits, when sync goes quiet,
+  /// on startup, and when Home loads — not only when new BLE data arrives.
+  void kickScoringPipeline() {
+    _scoringPipelineTimer?.cancel();
+    _scoringPipelineTimer = Timer(const Duration(seconds: 3), () {
+      unawaited(_runScoringPipeline());
+    });
+  }
+
+  /// Queues the work; never runs it. Everything goes through [DeriveScheduler]
+  /// because that is what holds analysis off during a live workout and while
+  /// iOS has the app in the background, where heavy compute gets it killed.
+  Future<void> _runScoringPipeline() async {
+    if (_scoringPipelineRunning || deriving || derivePending || reanalyzing) {
+      return;
+    }
+    _scoringPipelineRunning = true;
+    try {
+      final unscored = await LocalDb.unscoredDecodedDays(kAlgoVersion);
+      if (unscored.isEmpty) {
+        _pipelineAttempted = const {};
+        return;
+      }
+      if (_pipelineAttempted.containsAll(unscored)) return;
+      _pipelineAttempted = unscored;
+      _log('[pipeline] ${unscored.length} day(s) unscored — queueing heavy');
+      _deriveScheduler.requestHeavy();
+    } catch (e) {
+      _log('[pipeline] failed: $e');
+    } finally {
+      _scoringPipelineRunning = false;
+    }
   }
 
   /// REAL device timestamp of the newest record we hold (the band's own clock),
@@ -5216,6 +5846,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<bool> bluetoothReady() async {
+    if (kIsWeb) return true;
     if (!await FlutterBluePlus.isSupported) return false;
     // CoreBluetooth boots in `unknown` before settling — `.first` loses that
     // race and misreads a powered-on adapter as off. Wait for a determinate
@@ -5534,7 +6165,9 @@ class AppState extends ChangeNotifier {
       if (!breathingActive) return; // session ended while we awaited
       breathingResult = res;
       notifyListeners();
-      final score = res['ok'] == true ? (res['score'] as num?)?.toDouble() : null;
+      final score = res['ok'] == true
+          ? (res['score'] as num?)?.toDouble()
+          : null;
       unawaited(BreathingLiveActivity.update(coherenceScore: score));
     } catch (_) {
       /* best-effort; keep the last good result on screen rather than erroring */
@@ -5723,10 +6356,7 @@ class AppState extends ChangeNotifier {
       // that silently changed zone ceilings halfway through is worse than one
       // scored end-to-end on the band it began on. Null when nothing is
       // linked — unknown provenance, which refuses rather than assuming gen4.
-      hrMax: estimatedMaxHr(
-        (user?['age'] as num?),
-        engine.linkDeviceFamily,
-      ),
+      hrMax: estimatedMaxHr((user?['age'] as num?), engine.linkDeviceFamily),
       // TS-04 — zones are banded on the MEASURED pair when both exist. The
       // anchors are read on the same refresh that loads the nightly resting HR
       // (see [_refreshNightlyRhr]); an anchor that has not landed yet simply
@@ -5822,10 +6452,8 @@ class AppState extends ChangeNotifier {
       return;
     }
     final tracker = RouteTracker(
-      sink: (batch) => LocalDb.appendRoutePoints(
-        id,
-        [for (final p in batch) p.toRow(id)],
-      ),
+      sink: (batch) =>
+          LocalDb.appendRoutePoints(id, [for (final p in batch) p.toRow(id)]),
       zoneNow: () => _zoneFor(activeWorkout?.currentHr ?? 0),
     );
     _routeTracker = tracker;
@@ -5923,7 +6551,10 @@ class AppState extends ChangeNotifier {
       for (final row in rows) {
         final startSec = (row['start_ts'] as num?)?.toInt();
         final ageMs = startSec == null ? null : nowMs - startSec * 1000;
-        if (!resumed && ageMs != null && ageMs >= 0 && ageMs <= _kMaxLiveWorkoutAgeMs) {
+        if (!resumed &&
+            ageMs != null &&
+            ageMs >= 0 &&
+            ageMs <= _kMaxLiveWorkoutAgeMs) {
           resumed = true;
           final startMs = startSec! * 1000;
           final id = row['id'] as String? ?? 'w$startMs';
@@ -5955,17 +6586,19 @@ class AppState extends ChangeNotifier {
           _workoutRawBase = _liveRaw;
           _workoutSawSamples = false;
           _workoutMinuteSteps.clear();
-    // A first night may have been derived since init. This read finishes
-    // after the session below is constructed, so it back-fills the anchor on
-    // `activeWorkout` when it lands rather than blocking the start.
-    unawaited(_refreshNightlyRhr());
+          // A first night may have been derived since init. This read finishes
+          // after the session below is constructed, so it back-fills the anchor on
+          // `activeWorkout` when it lands rather than blocking the start.
+          unawaited(_refreshNightlyRhr());
           // Never overwrite a live timer reference without cancelling it.
           _workoutTimer?.cancel();
           _workoutTimer = Timer.periodic(
             const Duration(seconds: 1),
             (_) => _tickWorkout(),
           );
-          _log('[workout] resumed a live session still running after restart (id=$id).');
+          _log(
+            '[workout] resumed a live session still running after restart (id=$id).',
+          );
           // Re-arm GPS for the REST of the session. Without this a resumed
           // workout recorded no further route at all: the timer/calories/strain
           // all came back, the map silently never did, and the athlete only
@@ -5995,9 +6628,13 @@ class AppState extends ChangeNotifier {
             ...row,
             'status': 'done',
             'end_ts': row['end_ts'] ?? reconciledEndTs,
-            'end_ts_fabricated': hadRealEnd ? (row['end_ts_fabricated'] ?? 0) : 1,
+            'end_ts_fabricated': hadRealEnd
+                ? (row['end_ts_fabricated'] ?? 0)
+                : 1,
           });
-          _log('[workout] finalized a stale live-session row from a previous run (id=${row['id']}).');
+          _log(
+            '[workout] finalized a stale live-session row from a previous run (id=${row['id']}).',
+          );
         }
       }
       if (resumed) notifyListeners();
@@ -6043,8 +6680,9 @@ class AppState extends ChangeNotifier {
     final wSteps = workoutStepsMeasured;
     // Measured walking cadence, or null when this session had too few gait-like
     // minutes to have one — most indoor sessions. Never 0.
-    final wCadence =
-        _workoutSawSamples ? sessionCadenceSpm(_workoutMinuteSteps) : null;
+    final wCadence = _workoutSawSamples
+        ? sessionCadenceSpm(_workoutMinuteSteps)
+        : null;
     // Persist the finalized session before clearing the live state. zone_min =
     // the per-zone seconds the 1 Hz tick accumulated (Z1..Z5, minutes).
     final id = w.workoutId ?? 'w${w.startTime.millisecondsSinceEpoch}';
@@ -6054,7 +6692,8 @@ class AppState extends ChangeNotifier {
     // an omitted key would blank the stamp startWorkout banked — keep that one
     // when the link has since dropped rather than downgrading a real answer to
     // "unknown".
-    final bandFamily = engine.linkDeviceFamily ??
+    final bandFamily =
+        engine.linkDeviceFamily ??
         ((await LocalDb.session(id))?['device_family'] as String?);
     final sessionRow = {
       'id': id,
@@ -6228,8 +6867,9 @@ class AppState extends ChangeNotifier {
       // the whole day from what it is handed.
       final fields = {...await r.getJournalMetrics(date)};
       final now = fields['water_ml']?.value ?? 0;
-      fields['water_ml'] =
-          JournalMetricValue((now + spec.step).clamp(0, spec.max).toDouble());
+      fields['water_ml'] = JournalMetricValue(
+        (now + spec.step).clamp(0, spec.max).toDouble(),
+      );
       await r.postJournalMetrics(date, fields);
       _log('[gesture] water logged (+${spec.step.round()} ${spec.unit})');
       await HapticFeedback.mediumImpact();
@@ -6297,7 +6937,8 @@ class AppState extends ChangeNotifier {
           // movement and detected-workout prompts.
           priority: NotifPriority.normal,
           title: 'Still working out?',
-          body: 'Nothing above resting effort has been recorded for '
+          body:
+              'Nothing above resting effort has been recorded for '
               '${w.idleWatch.nudgeAfter.inMinutes} minutes. If the session '
               'is over, finish it from the Workout tab.',
           date: todayLabel(),
@@ -6483,8 +7124,12 @@ class LiveWorkoutState {
     // floor. Defaulted to match `computeManualSessionStats`, so the two paths
     // cannot disagree for a profile that carries no height.
     final heightCm = profile.heightCm ?? 170.0;
-    final restingRate =
-        ana.Calories.restingKcalPerS(coeffs, weightKg, heightCm, age);
+    final restingRate = ana.Calories.restingKcalPerS(
+      coeffs,
+      weightKg,
+      heightCm,
+      age,
+    );
 
     var kcal = 0.0;
     void bill(int bpm, double seconds) {
@@ -6539,9 +7184,9 @@ class LiveWorkoutState {
   /// The persisted `zone_min` payload: minutes in Z1..Z5 (index 0 = Z1 — the
   /// 5-element shape the Time-in-Zones bar parses). Z0 (rest) is excluded.
   List<double> zoneMinutes() => [
-        for (var z = 1; z <= 5; z++)
-          double.parse((zoneSeconds[z] / 60.0).toStringAsFixed(2)),
-      ];
+    for (var z = 1; z <= 5; z++)
+      double.parse((zoneSeconds[z] / 60.0).toStringAsFixed(2)),
+  ];
 
   /// Anchors for the live strain score. Held on the session because a workout
   /// must be scored against the profile it was performed under, not whatever
@@ -6652,8 +7297,8 @@ class LiveWorkoutState {
     this.hrMax,
     this.zoneSet,
     this.restingHr,
-  })  : _hrPeak = RollingMaxHr(age: age),
-        idleWatch = WorkoutIdleWatch(startedAt: startTime);
+  }) : _hrPeak = RollingMaxHr(age: age),
+       idleWatch = WorkoutIdleWatch(startedAt: startTime);
 
   /// The forgotten-session watch — see [WorkoutIdleWatch]. Anchored on
   /// [startTime], which for a session the reconcile path rehydrated is the

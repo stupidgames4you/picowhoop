@@ -3,6 +3,29 @@ import 'package:openstrap_edge/compute/derive_prepare.dart';
 import 'package:openstrap_edge/compute/substrate.dart';
 
 void main() {
+  test('DecodedSubstrateBuilder matches single-page substrateFromDecodedPage', () {
+    final start = DateTime(2026, 6, 27, 10).millisecondsSinceEpoch ~/ 1000;
+    final frames = [
+      {
+        'rec_ts': start,
+        'hr': 72,
+        'ax': 0.0,
+        'ay': 0.0,
+        'az': 1.0,
+        'spo2_red': 0,
+        'spo2_ir': 0,
+        'skin_temp': 0,
+        'skin_contact': 0,
+        'step_count': -1,
+        'hr_valid': 1,
+      },
+    ];
+    const rr = <Map<String, dynamic>>[];
+    final direct = substrateFromDecodedPage(frames, rr);
+    final builder = DecodedSubstrateBuilder()..addPage(frames, rr);
+    expect(builder.build().toJson(), direct.toJson());
+  });
+
   test(
     'prepareDerivationPayload can filter a multi-day substrate to one target day',
     () {

@@ -61,7 +61,8 @@ List<HealthHeartRateSample> normalizeHealthHeartRateSamples(
   for (var index = 0; index < rows.length; index++) {
     final row = rows[index];
     final seconds = (row['minute_ts'] as num?)?.toInt();
-    final bpm = (row['avg_hr'] as num?)?.toInt();
+    // Nearest, not truncated: truncation read half a beat low on average.
+    final bpm = (row['avg_hr'] as num?)?.round();
     if (seconds == null || bpm == null || bpm < 1 || bpm > 300) continue;
     final time = DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
     if (time.isBefore(start) || !time.isBefore(end)) continue;

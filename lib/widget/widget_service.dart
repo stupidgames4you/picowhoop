@@ -82,7 +82,9 @@ class WidgetService {
     if (repo == null) return;
     try {
       await push(TodayData.fromJson(await repo.getToday()));
-    } catch (_) {/* the widget is a mirror; it must never break its source */}
+    } catch (_) {
+      /* the widget is a mirror; it must never break its source */
+    }
   }
 
   /// True when [t] is describing a day that is more than one calendar day
@@ -101,9 +103,7 @@ class WidgetService {
     final day = _parseDay(s.overnightDay ?? s.activityDay ?? s.todayDay);
     if (day == null) return false;
     final today = now ?? DateTime.now();
-    return DateTime(today.year, today.month, today.day)
-            .difference(day)
-            .inDays >
+    return DateTime(today.year, today.month, today.day).difference(day).inDays >
         1;
   }
 
@@ -112,7 +112,9 @@ class WidgetService {
     if (label == null) return null;
     final p = label.split('-');
     if (p.length != 3) return null;
-    final y = int.tryParse(p[0]), m = int.tryParse(p[1]), d = int.tryParse(p[2]);
+    final y = int.tryParse(p[0]),
+        m = int.tryParse(p[1]),
+        d = int.tryParse(p[2]);
     if (y == null || m == null || d == null) return null;
     return DateTime(y, m, d);
   }
@@ -230,7 +232,8 @@ class WidgetService {
       // clean current-day sync. Including it guarantees a new day always
       // pushes while keeping the within-day skip that is the point of the
       // gate.
-      final statusDay = t.status?.overnightDay ??
+      final statusDay =
+          t.status?.overnightDay ??
           t.status?.activityDay ??
           t.status?.todayDay ??
           '';
@@ -243,26 +246,36 @@ class WidgetService {
       final rings = [
         rv == null
             ? _gapRing('recovery', readiness, 'Not scored')
-            : _Ring('recovery',
+            : _Ring(
+                'recovery',
                 value: '${rv.round()}',
                 sub: band.label,
-                frac: rv / 100),
+                frac: rv / 100,
+              ),
         s.isEmpty
             // 0-21 is the scale's own ceiling, not a target invented here.
             ? _gapRing('strain', s, 'No strain', unit: 'days')
-            : _Ring('strain',
+            : _Ring(
+                'strain',
                 value: s.value!.toStringAsFixed(1),
                 sub: 'of 21',
-                frac: s.value! / 21),
+                frac: s.value! / 21,
+              ),
         sleep.isEmpty
-            ? _gapRing('sleep', sleep, 'No sleep',
-                fallbackWhy: 'No night long enough to score was recorded.')
-            : _Ring('sleep',
+            ? _gapRing(
+                'sleep',
+                sleep,
+                'No sleep',
+                fallbackWhy: 'No night long enough to score was recorded.',
+              )
+            : _Ring(
+                'sleep',
                 value: hm(sleep.value),
                 sub: needMin <= 0 ? 'No target yet' : 'of ${hm(need.value)}',
                 frac: needMin <= 0 || sleep.isEmpty
                     ? null
-                    : sleep.value! / need.value!),
+                    : sleep.value! / need.value!,
+              ),
       ];
 
       // THE CHANGE GATE. push() runs after EVERY derive pass; an unchanged
@@ -386,6 +399,7 @@ class WidgetService {
       ]) {
         await HomeWidget.saveWidgetData<String>(k, '');
       }
+      await HomeWidget.saveWidgetData<bool>('pending_sync', false);
       // The two App Intent latches. They are set by the widget process and
       // consumed by Dart on the next resume, so "Delete everything" used to
       // leave an armed end_session on disk that killed the NEXT workout.
@@ -425,18 +439,28 @@ class WidgetService {
   /// fires ~1 Hz on live HR; reloading the widget every tick is wasteful).
   /// Sentinel: pct -1 = never seen the band. [name] is the strap's advertising
   /// name (the widget falls back to "Strap" when empty/null).
-  static Future<void> pushBattery(int? pct, bool? charging, String? name) async {
+  static Future<void> pushBattery(
+    int? pct,
+    bool? charging,
+    String? name,
+  ) async {
     try {
       await init();
       await HomeWidget.saveWidgetData<int>('batt_pct', pct ?? -1);
       await HomeWidget.saveWidgetData<bool>('batt_charging', charging ?? false);
       await HomeWidget.saveWidgetData<String>('batt_name', name ?? '');
       await HomeWidget.saveWidgetData<int>(
-          'batt_at', DateTime.now().millisecondsSinceEpoch ~/ 1000);
+        'batt_at',
+        DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      );
       await HomeWidget.updateWidget(
-          iOSName: _batteryIOSName, androidName: _batteryAndroidName);
+        iOSName: _batteryIOSName,
+        androidName: _batteryAndroidName,
+      );
       await _syncWatch();
-    } catch (_) {/* widgets unavailable / not configured yet — ignore */}
+    } catch (_) {
+      /* widgets unavailable / not configured yet — ignore */
+    }
   }
 
   /// Tell the iOS widget + Live Activity which appearance the app is rendering
@@ -496,6 +520,26 @@ class WidgetService {
     return null;
   }
 
+  /// True once (and clears) when the Sync PicoWhoop App Shortcut asks the
+  /// foreground Flutter process to run a complete manual sync.  This is a
+  /// separate latch from [consumePendingRoute]: a sync is work, not a screen,
+  /// and routing it through navigation made the shortcut look successful while
+  /// never actually contacting the band.
+  static Future<bool> consumePendingSync() async {
+    try {
+      await init();
+      final requested = await HomeWidget.getWidgetData<bool>(
+        'pending_sync',
+        defaultValue: false,
+      );
+      if (requested == true) {
+        await HomeWidget.saveWidgetData<bool>('pending_sync', false);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   /// True once (and clears) if the BREATHING Live Activity's stop button was
   /// tapped. A separate flag (`end_breathing_session`) from the workout's
   /// `end_session` — EndBreathingIntent in OpenStrapBreathingLiveActivity.swift
@@ -532,26 +576,36 @@ class WidgetService {
   /// baseline still filling — the one absence that is progress and can honestly
   /// draw an arc — otherwise the word and the pipeline's own reason.
   /// Mirrors `_gap` in lib/ui2/screens/home_screen.dart.
-  static _Ring _gapRing(String key, Metric m, String word,
-      {String unit = 'nights', String fallbackWhy = ''}) {
+  static _Ring _gapRing(
+    String key,
+    Metric m,
+    String word, {
+    String unit = 'nights',
+    String fallbackWhy = '',
+  }) {
     final counts = baselineCountsFromNote(m.note);
     if (counts != null) {
-      return _Ring(key,
-          state: 1,
-          value: 'Calibrating',
-          sub: '${counts.have} of ${counts.need} $unit',
-          frac: (counts.have / counts.need).clamp(0.0, 1.0));
+      return _Ring(
+        key,
+        state: 1,
+        value: 'Calibrating',
+        sub: '${counts.have} of ${counts.need} $unit',
+        frac: (counts.have / counts.need).clamp(0.0, 1.0),
+      );
     }
-    return _Ring(key,
-        state: 2,
-        value: word,
-        // THE PIPELINE'S REASON FIRST, a sentence written here second, and
-        // where there is neither the ring says it does not know rather than
-        // guessing a cause.
-        why: whyFromNote(m.note, unit: unit) ??
-            (fallbackWhy.isNotEmpty
-                ? fallbackWhy
-                : 'Nothing recorded says why this is missing.'));
+    return _Ring(
+      key,
+      state: 2,
+      value: word,
+      // THE PIPELINE'S REASON FIRST, a sentence written here second, and
+      // where there is neither the ring says it does not know rather than
+      // guessing a cause.
+      why:
+          whyFromNote(m.note, unit: unit) ??
+          (fallbackWhy.isNotEmpty
+              ? fallbackWhy
+              : 'Nothing recorded says why this is missing.'),
+    );
   }
 
   static String _coachLine(CoachData? c) {
@@ -592,11 +646,12 @@ class _Ring {
   /// arc that laps itself, or a progress bar that draws past its own end,
   /// depending on which of the four targets is reading. The number the ring
   /// shows is the real one ("8h 10m of 7h 30m"); only the arc is bounded.
-  _Ring(this.key,
-      {this.state = 0,
-      required this.value,
-      this.sub = '',
-      this.why = '',
-      double? frac})
-      : frac = frac == null ? -1 : frac.clamp(0.0, 1.0);
+  _Ring(
+    this.key, {
+    this.state = 0,
+    required this.value,
+    this.sub = '',
+    this.why = '',
+    double? frac,
+  }) : frac = frac == null ? -1 : frac.clamp(0.0, 1.0);
 }

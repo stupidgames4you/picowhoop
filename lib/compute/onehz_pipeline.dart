@@ -358,7 +358,11 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   // HRV/RHR are rest/sleep-only per the catalog. Running correctRr+hrvTime over
   // the SLEEP RR (not the whole day) is what brings RMSSD back to physiological
   // tens-of-ms instead of the whole-day ~166 ms inflated value.
-  final corrected = correctRr(d.sleepRrMs, rrTsMs: d.sleepRrTsMs);
+  //
+  // Only the stretches where the optical sensor was actually tracking beats:
+  // see [quietRr]. Every HRV figure below reads these, never `d.sleepRr*`.
+  final (sleepRrMs, sleepRrTsMs) = quietRr(d.sleepRrMs, d.sleepRrTsMs);
+  final corrected = correctRr(sleepRrMs, rrTsMs: sleepRrTsMs);
   final nn = corrected.nn;
   final nnTimes = corrected.nnTimesMs;
   final artifactFraction = (1.0 - corrected.cleanFraction).clamp(0.0, 1.0);
@@ -394,11 +398,11 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   final hrvT = hrvTime(nn, nnTimesMs: nnTimes);
   // Keep the robust estimator as a secondary detail only; the canonical nightly
   // RMSSD follows the sleep-session windowed formulation.
-  final nremMask = _nremMaskAlignedToNn(d, nnTimes, d.sleepRrTsMs);
+  final nremMask = _nremMaskAlignedToNn(d, nnTimes, sleepRrTsMs);
   final robustRmssd = nocturnalRmssd(nn, nnTimes, stageMaskPerSec: nremMask);
   final sleepSessionRmssdMetric = sleepSessionWindowedRmssd(
-    d.sleepRrMs,
-    d.sleepRrTsMs,
+    sleepRrMs,
+    sleepRrTsMs,
     startSec: d.sleepOnsetSec,
     endSec: d.sleepOffsetSec,
   );
@@ -846,10 +850,11 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   // at: the START of the first RR interval = its END stamp minus its own
   // length. Without it the stored `t` was seconds-since-first-beat on a view
   // (`v_series`) whose contract — and the coach prompt — say epoch seconds.
-  final hrvOriginMs = (d.sleepRrTsMs.isEmpty || d.sleepRrMs.isEmpty)
+  final hrvOriginMs = (sleepRrTsMs.isEmpty || sleepRrMs.isEmpty)
       ? null
-      : d.sleepRrTsMs.first - d.sleepRrMs.first;
+      : sleepRrTsMs.first - sleepRrMs.first;
   final hrvTimeline = _hrvTimeline(nn, nnTimes, hrvOriginMs);
+  final sdnn5min = sdnnWindows(nn, nnTimes, hrvOriginMs);
   // CV-06 — the SHAPE of the night: per-bin RMSSD over the same cleaned NN the
   // headline uses, so the curve and the number can never disagree. Bins that
   // fall under the beat floor stay in the series as HOLES on purpose — dropping
@@ -1189,8 +1194,8 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   // the smoothed per-minute RMSSD series (REM peaks / NREM troughs), NOT
   // categorical REM-episode counting. Over the sleep window's RR.
   final cyc = detectSleepCycles(
-    d.sleepRrMs,
-    d.sleepRrTsMs,
+    sleepRrMs,
+    sleepRrTsMs,
     d.sleepOnsetSec,
     d.sleepOffsetSec,
   );
@@ -1204,8 +1209,8 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   // honest wrapper: ESTIMATE tier, HRV-derived, absent with a reason when the
   // window cannot support detection. The raw keys stay for existing readers.
   sleep['cycles_metric'] = sleepCyclesMetric(
-    d.sleepRrMs,
-    d.sleepRrTsMs,
+    sleepRrMs,
+    sleepRrTsMs,
     d.sleepOnsetSec,
     d.sleepOffsetSec,
   ).toJson((v) => v.toJson());
@@ -1360,12 +1365,14 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
       'strain_curve': strainCurve,
       'zone_timeline': zoneTimeline,
       'hrv_timeline': hrvTimeline,
+      'sdnn_5min': sdnn5min,
       'hypnogram': hypnogram,
     },
     'coverage': {
       'hr_samples': d.dayHr.length,
       'hr_valid': dayHrValid.length,
       'rr_beats': d.sleepRrMs.length,
+      'rr_beats_tracked': sleepRrMs.length,
       'nn_clean': nn.length,
       'clean_fraction': _round(corrected.cleanFraction, 4),
       'sleep_seconds': inBedSec ?? 0,
@@ -1776,12 +1783,19 @@ List<Map<String, num>> _hrvTimeline(
     // windows, with nothing marking it as the outlier-prone sample it is.
     if (nnTimes[i] - nnTimes[0] < winMs) continue;
     if (i - lo >= 10) {
+      // Only beats adjacent in TIME are differenced, the rule `hrvTime` uses:
+      // across a dropout or a dropped run the "difference" is between two
+      // unrelated beats, and each one drew a spike on the curve.
       var ssd = 0.0;
+      var pairs = 0;
       for (var k = lo + 1; k <= i; k++) {
+        if (nnTimes[k] - nnTimes[k - 1] > nn[k] + 0.5) continue;
         final diff = nn[k] - nn[k - 1];
         ssd += diff * diff;
+        pairs++;
       }
-      final rmssd = math.sqrt(ssd / (i - lo));
+      if (pairs < 10) continue;
+      final rmssd = math.sqrt(ssd / pairs);
       final tSec = ((originMs + nnTimes[i]) / 1000).round();
       if (out.isEmpty || tSec - out.last['t']! > 60) {
         out.add({'t': tSec, 'v': _round(rmssd, 1)});
@@ -1789,6 +1803,83 @@ List<Map<String, num>> _hrvTimeline(
     }
   }
   return out;
+}
+
+/// The beats from the 5-minute stretches where the sensor was tracking a pulse.
+///
+/// While the wrist moves the band still reports beat intervals, but they are
+/// scatter: roughly a third or more sit over 20 % away from their neighbours,
+/// where a still wrist gives almost none. `correctRr` cannot remove them,
+/// because its threshold is the LOCAL spread — inside such a stretch the scatter
+/// is the baseline, so it passes as clean and shows up as enormous HRV.
+///
+/// MEASURED on a real WHOOP 4 night against an Apple Watch worn at
+/// the same time: stretches were either 0–5 % scatter or 28–49 %, one was 12 %,
+/// and nothing lay between, so [maxScatter] sits in an empty gap. The scattered
+/// ones read 270–310 ms SDNN beside a night of 30–120. They were the hour before
+/// the Watch says sleep began, and one fifteen-minute disturbance. This is one
+/// person and one full night: the gap is wide, the sample is not.
+///
+/// Whole stretches go, not single beats: what survives inside a scattered one is
+/// whichever noise happened to land near the median.
+(List<double>, List<double>) quietRr(
+  List<double> rrMs,
+  List<double> rrTsMs, {
+  double maxScatter = 0.10,
+}) {
+  if (rrMs.isEmpty || rrTsMs.length != rrMs.length) return (rrMs, rrTsMs);
+  final windows = <int, List<int>>{};
+  final scattered = <int, int>{};
+  for (var i = 0; i < rrMs.length; i++) {
+    final near = rrMs.sublist(math.max(0, i - 5), math.min(rrMs.length, i + 6))
+      ..sort();
+    final mid = near[near.length ~/ 2];
+    final w = (rrTsMs[i] - rrTsMs.first) ~/ 300000;
+    (windows[w] ??= []).add(i);
+    if ((rrMs[i] - mid).abs() > 0.2 * mid) {
+      scattered[w] = (scattered[w] ?? 0) + 1;
+    }
+  }
+  final keep = [
+    for (final e in windows.entries)
+      if ((scattered[e.key] ?? 0) <= maxScatter * e.value.length) ...e.value,
+  ];
+  if (keep.length == rrMs.length) return (rrMs, rrTsMs);
+  return ([for (final i in keep) rrMs[i]], [for (final i in keep) rrTsMs[i]]);
+}
+
+/// SDNN over consecutive, non-overlapping 5-minute windows of cleaned sleep NN:
+/// {t, v}, `t` = the window's START in epoch seconds, `v` in ms.
+///
+/// This is the shape every other writer of Apple's HRV type uses — a short
+/// reading at the moment it was taken — so the night can be exported as real
+/// readings instead of one summary stamped at an invented instant.
+///
+/// A window is kept only when its beats cover [minCoverage] of it: SDNN over a
+/// minute of beats is not a 5-minute SDNN. No origin means no honest clock, so
+/// nothing is emitted.
+List<Map<String, num>> sdnnWindows(
+  List<double> nn,
+  List<double> nnTimes,
+  double? originMs, {
+  double minCoverage = 0.8,
+}) {
+  if (nn.length < 2 || nnTimes.length != nn.length || originMs == null) {
+    return const [];
+  }
+  const winMs = 300000.0;
+  final buckets = <int, List<double>>{};
+  for (var i = 0; i < nn.length; i++) {
+    (buckets[nnTimes[i] ~/ winMs] ??= []).add(nn[i]);
+  }
+  return [
+    for (final k in buckets.keys.toList()..sort())
+      if (buckets[k]!.fold(0.0, (a, b) => a + b) >= minCoverage * winMs)
+        {
+          't': ((originMs + k * winMs) / 1000).round(),
+          'v': _round(stddev(buckets[k]!)!, 1),
+        },
+  ];
 }
 
 /// Hypnogram segments {start,end,stage} (epoch seconds) from the single-source

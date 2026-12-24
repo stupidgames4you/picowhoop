@@ -154,6 +154,9 @@ Map<String, Widget> goldenCases() => {
       // swept: they are the two components a regression would be noticed in
       // last and cost the most.
       'rings': const RingTrio(d: _ringsMeasured),
+      // The same three scores as the Ledger shell draws them.
+      'ledger_scores': const LedgerScoreBoard(d: _ringsMeasured),
+      'ledger_scores_calibrating': const LedgerScoreBoard(d: _ringsCalibrating),
       // The two states that decide whether the trio is honest, in one picture:
       // recovery still filling its baseline (progress, not a bad score), and a
       // real duration with no computed need to draw it against.

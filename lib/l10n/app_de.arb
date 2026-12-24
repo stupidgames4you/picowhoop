@@ -2131,7 +2131,7 @@
   "settingsNo": "Nein",
   "settingsContribute": "Beitragen",
   "settingsResetTitle": "Alles löschen?",
-  "settingsResetBody": "Dies löscht dauerhaft und ohne Kopie an anderer Stelle:\n\n· jeden gemessenen Tag, Schlaf, Workout und jede Route\n· jedes Laborergebnis, jede Mahlzeit, Medikamentendosis, Gewohnheit, Atemübung und jeden protokollierten Satz\n· dein Tagebuch, Zyklusprotokoll und gleitende Baselines\n· dein Profil, jede Einstellung und jeden gespeicherten KI-Schlüssel\n· das Homescreen-Widget und jede geplante Erinnerung\n\nDas Band wird entkoppelt und kann den bereits übertragenen Verlauf nicht erneut senden. Exportiere zuerst über Deine Daten, wenn du eine Kopie möchtest.",
+  "settingsResetBody": "Dies löscht dauerhaft aus der App auf diesem Gerät:\n\n· jeden gemessenen Tag, Schlaf, Workout und jede Route\n· jedes Laborergebnis, jede Mahlzeit, Medikamentendosis, Gewohnheit, Atemübung und jeden protokollierten Satz\n· dein Tagebuch, Zyklusprotokoll und gleitende Baselines\n· dein Profil, jede Einstellung und jeden gespeicherten KI-Schlüssel\n· das Homescreen-Widget und jede geplante Erinnerung\n\nDas Band wird entkoppelt und kann den bereits übertragenen Verlauf nicht erneut senden. Exportiere zuerst über Deine Daten, wenn du eine Kopie möchtest.\n\nBereits gespeicherte Backup-Dateien und Exporte bleiben erhalten, ebenso alles, was schon in deine Gesundheits-App geschrieben wurde. Lösche sie selbst, wenn sie ebenfalls weg sollen.",
   "settingsResetKeepData": "Meine Daten behalten",
   "settingsResetDeleteEverything": "Alles löschen",
   "settingsNavTitle": "Einstellungen",

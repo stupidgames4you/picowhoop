@@ -2143,7 +2143,7 @@
   "settingsNo": "No",
   "settingsContribute": "Contribuir",
   "settingsResetTitle": "¿Eliminar todo?",
-  "settingsResetBody": "Esto elimina, de forma permanente y sin copia en ningún otro lugar:\n\n· cada día medido, sueño, entrenamiento y ruta\n· cada resultado de laboratorio, comida, dosis de medicación, hábito, sesión de respiración y serie registrada\n· tu diario, registro de ciclo y líneas base continuas\n· tu perfil, cada preferencia y cualquier clave de IA guardada\n· el widget de pantalla de inicio y cada recordatorio programado\n\nEl band queda desvinculado, y no puede reenviar el historial que ya entregó. Exporta desde Tus datos primero si quieres una copia.",
+  "settingsResetBody": "Esto elimina de forma permanente, de la app en este dispositivo:\n\n· cada día medido, sueño, entrenamiento y ruta\n· cada resultado de laboratorio, comida, dosis de medicación, hábito, sesión de respiración y serie registrada\n· tu diario, registro de ciclo y líneas base continuas\n· tu perfil, cada preferencia y cualquier clave de IA guardada\n· el widget de pantalla de inicio y cada recordatorio programado\n\nEl band queda desvinculado, y no puede reenviar el historial que ya entregó. Exporta desde Tus datos primero si quieres una copia.\n\nLos archivos de copia de seguridad y las exportaciones que ya guardaste se conservan, igual que todo lo ya escrito en tu app de salud. Elimínalos tú si también quieres que desaparezcan.",
   "settingsResetKeepData": "Conservar mis datos",
   "settingsResetDeleteEverything": "Eliminar todo",
   "settingsNavTitle": "Ajustes",

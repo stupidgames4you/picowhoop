@@ -1,15 +1,19 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
+
 import '../data/db.dart';
 
 enum DeriveJobKind { light, heavy }
 
-/// Serializes derive work behind the capture pipeline using durable queued jobs.
+/// Serializes derive work using durable queued jobs.
 ///
-/// While an offload is active we persist intent in `compute_jobs` and defer the
-/// actual derive until capture has settled for a small window. On restart, any
-/// interrupted running job is re-queued and resumed.
+/// Derivation only reads records that have already committed locally. It is
+/// therefore independent of the Bluetooth offload that may still be adding
+/// newer records: a pass scores its durable snapshot, and a later job picks up
+/// anything that arrives afterwards. On restart, any interrupted running job
+/// is re-queued and resumed.
 class DeriveScheduler {
   DeriveScheduler({
     required this.run,
@@ -41,7 +45,9 @@ class DeriveScheduler {
 
   bool _offloadActive = false;
 
-  /// True while a live workout is running. Held exactly like [_offloadActive].
+  /// True while a live workout is running. Held unlike [_offloadActive]: a
+  /// live capture can safely receive lightweight snapshot derives, whereas a
+  /// workout's HR/GPS streams need the database and CPU to themselves.
   ///
   /// Heavy derivation spawns an isolate (roughly doubling peak heap) and hits
   /// the DB hard. Nothing used to stop that landing in the middle of a run or
@@ -78,7 +84,7 @@ class DeriveScheduler {
   bool _pendingLight = false;
   bool _pendingHeavy = false;
   Timer? _timer;
-  bool _refreshing = false;
+  Completer<void>? _refreshInFlight;
 
   Future<void> init() async {
     await LocalDb.recoverComputeJobs();
@@ -92,14 +98,14 @@ class DeriveScheduler {
   bool get pendingHeavy => _pendingHeavy;
 
   Map<String, dynamic> snapshot() => {
-        'offload_active': _offloadActive,
-        'workout_active': _workoutActive,
-        'workout_hold_expired': _workoutHoldExpired,
-        'background': _background,
-        'running': _running,
-        'pending_light': _pendingLight,
-        'pending_heavy': _pendingHeavy,
-      };
+    'offload_active': _offloadActive,
+    'workout_active': _workoutActive,
+    'workout_hold_expired': _workoutHoldExpired,
+    'background': _background,
+    'running': _running,
+    'pending_light': _pendingLight,
+    'pending_heavy': _pendingHeavy,
+  };
 
   void markStoredData() {
     unawaited(_enqueue(type: 'derive_light', reason: 'stored_data'));
@@ -120,8 +126,10 @@ class DeriveScheduler {
       _workoutCapTimer?.cancel();
       _workoutCapTimer = Timer(workoutHoldCap, () {
         _workoutHoldExpired = true;
-        log('[derive-scheduler] workout still live past the hold cap — '
-            'treating it as forgotten; derive may run');
+        log(
+          '[derive-scheduler] workout still live past the hold cap — '
+          'treating it as forgotten; derive may run',
+        );
         onChanged();
         _arm();
       });
@@ -141,13 +149,15 @@ class DeriveScheduler {
     if (_offloadActive == active) return;
     _offloadActive = active;
     if (active) {
-      _timer?.cancel();
-      _timer = null;
-      log('[derive-scheduler] capture active — holding derive work');
+      log(
+        '[derive-scheduler] capture active — allowing light live refreshes; '
+        'holding heavy derive work',
+      );
       onChanged();
+      _arm();
       return;
     }
-    log('[derive-scheduler] capture settled — derive may run');
+    log('[derive-scheduler] capture settled — heavy derive may run');
     onChanged();
     _arm();
   }
@@ -157,7 +167,7 @@ class DeriveScheduler {
   /// stay durable and drain when we come back to the foreground.
   void setBackground(bool background) {
     // Only defer derivation on iOS. Android has a foreground service, so we have OS budget.
-    final effectiveBackground = Platform.isIOS ? background : false;
+    final effectiveBackground = !kIsWeb && Platform.isIOS ? background : false;
     if (_background == effectiveBackground) return;
     _background = effectiveBackground;
     if (_background) {
@@ -179,44 +189,60 @@ class DeriveScheduler {
     _workoutCapTimer = null;
   }
 
-  Future<void> _enqueue({
-    required String type,
-    required String reason,
-  }) async {
+  Future<void> _enqueue({required String type, required String reason}) async {
     await LocalDb.enqueueDeriveJob(type: type, reason: reason);
     await _refreshSnapshot();
     _arm();
   }
 
+  bool get _webCapture => kIsWeb && _offloadActive;
+
   void _arm() {
-    if (_running || _offloadActive || _background || _workoutHeld) return;
-    if (!_pendingLight && !_pendingHeavy) {
+    if (_running || _background || _workoutHeld) return;
+    // A derive reads only committed rows. Do not turn a live Bluetooth sync
+    // into a gate: it can take minutes, while the saved snapshot can be scored
+    // immediately and refreshed again when newer rows land.
+    //
+    // EXCEPT ON THE WEB, where there is no isolate: a heavy pass runs on the
+    // thread that also receives Bluetooth notifications, stalls them past the
+    // idle watchdog, and aborts the very download it is waiting on.
+    final hasRunnableWork = _pendingLight || (_pendingHeavy && !_webCapture);
+    if (!hasRunnableWork) {
       unawaited(_refreshSnapshot());
       return;
     }
+    // During a continuous capture this is a throttle rather than a debounce:
+    // each incoming packet calls [_arm], but a settled timer must be allowed
+    // to fire so Home refreshes from the snapshot every [lightSettle].
+    if (_offloadActive && _timer != null) return;
     _timer?.cancel();
-    _timer = Timer(_pendingHeavy ? heavySettle : lightSettle, () {
+    _timer = Timer(_pendingHeavy && !_webCapture ? heavySettle : lightSettle, () {
       unawaited(_drain());
     });
     onChanged();
   }
 
   Future<void> _drain() async {
-    if (_running || _offloadActive || _background || _workoutHeld) return;
+    if (_running || _background || _workoutHeld) return;
     _timer?.cancel();
     _timer = null;
-    final job = await LocalDb.takeNextComputeJob();
+    // Heavy jobs have higher queue priority. Both heavy and light work use a
+    // durable database snapshot, so off the web neither is blocked by an active
+    // capture (see [_arm]).
+    final job = await LocalDb.takeNextComputeJob(
+      type: _webCapture ? 'derive_light' : null,
+    );
     if (job == null) {
       await _refreshSnapshot();
       return;
     }
     final id = job['id']?.toString();
-    // RE-CHECK THE GATES AFTER ACQUISITION. The checks above happened before a
-    // DB round-trip, and a workout can start (or an offload/background flip can
-    // land) inside it — at which point running the pass is exactly what the
-    // gate exists to prevent. The job is already marked `running` by
-    // takeNextComputeJob, so hand it back rather than leaving it claimed.
-    if (_offloadActive || _background || _workoutHeld) {
+    // Re-check the gates after acquisition. A workout or background transition
+    // can land during the DB round trip; capture state deliberately cannot.
+    // The job is already marked `running`, so hand it back rather than leaving
+    // it claimed.
+    final isHeavy = job['type']?.toString() == 'derive_heavy';
+    if (_background || _workoutHeld || (_webCapture && isHeavy)) {
       if (id != null && id.isNotEmpty) {
         await LocalDb.requeueComputeJob(id);
       }
@@ -226,17 +252,19 @@ class DeriveScheduler {
     final kind = _parseKind(job['type']?.toString());
     _running = true;
     await _refreshSnapshot();
-    log('[derive-scheduler] running ${kind == DeriveJobKind.heavy ? "heavy" : "light"} pass');
+    log(
+      '[derive-scheduler] running ${kind == DeriveJobKind.heavy ? "heavy" : "light"} pass',
+    );
     try {
       await run(kind: kind);
       if (id != null && id.isNotEmpty) {
         await LocalDb.completeComputeJob(id);
       }
     } catch (e) {
+      log('[derive-scheduler] pass failed: $e');
       if (id != null && id.isNotEmpty) {
         await LocalDb.failComputeJob(id, '$e');
       }
-      rethrow;
     } finally {
       _running = false;
       await _refreshSnapshot();
@@ -256,20 +284,34 @@ class DeriveScheduler {
   }
 
   Future<void> _refreshSnapshot() async {
-    if (_refreshing) return;
-    _refreshing = true;
+    // A burst of durable writes can enqueue several jobs before the first
+    // `computeJobs` query comes back. Previously every later caller returned
+    // immediately while this refresh was in flight, then called `_arm()` from
+    // a stale "no pending work" snapshot. Nothing called `_arm()` again once
+    // the first query finally observed the jobs, so analysis could remain
+    // queued forever until another BLE event happened to arrive.
+    //
+    // Join the in-flight refresh instead. Every enqueue therefore arms from
+    // the same current snapshot, rather than merely avoiding concurrent DB
+    // reads at the cost of losing the wake-up.
+    final inFlight = _refreshInFlight;
+    if (inFlight != null) {
+      await inFlight.future;
+      return;
+    }
+    final completed = Completer<void>();
+    _refreshInFlight = completed;
     try {
       final jobs = await LocalDb.computeJobs(state: 'queued', limit: 50);
       _pendingLight = jobs.any(
-        (job) =>
-            job['type']?.toString() == 'derive_light',
+        (job) => job['type']?.toString() == 'derive_light',
       );
       _pendingHeavy = jobs.any(
-        (job) =>
-            job['type']?.toString() == 'derive_heavy',
+        (job) => job['type']?.toString() == 'derive_heavy',
       );
     } finally {
-      _refreshing = false;
+      _refreshInFlight = null;
+      if (!completed.isCompleted) completed.complete();
       onChanged();
     }
   }

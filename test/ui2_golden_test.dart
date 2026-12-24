@@ -135,7 +135,7 @@ void main() {
     }
   }
 
-  testWidgets('the shell has five destinations and cannot grow a sixth',
+  testWidgets('the tab bar shows Today, Trends and Settings, and no more',
       (tester) async {
     await tester.pumpWidget(MaterialApp(
       theme: buildTheme(Brightness.light),
@@ -144,8 +144,12 @@ void main() {
       ),
     ));
     expect(ShellDomain.values, hasLength(5));
+    // The daily shell keeps Nutrition and Workout reachable by code but off the
+    // bar on purpose.
+    const shown = {ShellDomain.home, ShellDomain.health, ShellDomain.wellness};
     for (final d in ShellDomain.values) {
-      expect(find.text(d.label), findsWidgets, reason: '${d.label} tab missing');
+      expect(find.text(d.label), shown.contains(d) ? findsWidgets : findsNothing,
+          reason: d.label);
     }
   });
 

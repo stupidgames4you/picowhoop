@@ -1648,18 +1648,18 @@ void _burstOrdering() {
         b.rx(_gen5V18Inner(ts: _wallNow() - 3600, counter: 4300));
         async.flushMicrotasks();
 
-        // 55 s of chatter-only traffic. Each console line is a count member
+        // 18 s of chatter-only traffic. Each console line is a count member
         // riding the offload queue, and each used to re-arm the idle
         // watchdog — so a strap that stalled mid-burst but kept logging
         // never hit the timeout.
-        for (var i = 0; i < 5; i++) {
-          async.elapse(const Duration(seconds: 11));
+        for (var i = 0; i < 3; i++) {
+          async.elapse(const Duration(seconds: 6));
           b.rx(_consoleInner(10 + i), role: 'events');
           async.flushMicrotasks();
         }
         expect(b.opcodes, isNot(contains(Cmd.abortHistoricalTransmits)));
 
-        async.elapse(const Duration(seconds: 10));
+        async.elapse(const Duration(seconds: 3));
         async.flushMicrotasks();
         expect(b.opcodes, contains(Cmd.abortHistoricalTransmits),
             reason: 'the fuse measures real drain progress, not chatter');
