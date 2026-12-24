@@ -21,8 +21,8 @@ permissions:
 
 jobs:
   ios:
-    # macos-26 machines were queueing without end; this image has recent Xcodes.
-    runs-on: macos-15
+    # GitHub ran out of Apple-chip Macs (jobs failed unstarted); Intel ones build the same app.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     env:
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.picowhoop.app' }}
