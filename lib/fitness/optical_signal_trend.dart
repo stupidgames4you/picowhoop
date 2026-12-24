@@ -30,7 +30,9 @@ class OpticalSignalTrend {
   }) {
     if (earlierMean == null || recentMean == null ||
         earlierMean <= 0 || recentMean <= 0 ||
-        earlierCount < 30 || recentCount < 30) return unavailable;
+        earlierCount < 30 || recentCount < 30) {
+      return unavailable;
+    }
     final change = (recentMean - earlierMean) / earlierMean;
     return OpticalSignalTrend(
       change > .05

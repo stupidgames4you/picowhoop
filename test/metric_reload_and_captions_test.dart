@@ -32,7 +32,6 @@ class _Repo extends LocalRepository {
 
 class _App extends AppState {
   _App() : super.forTesting();
-  bool busy = false;
   @override
   bool get deriving => busy;
 }

@@ -21,8 +21,13 @@ permissions:
 
 jobs:
   ios:
-    # GitHub ran out of Apple-chip Macs (jobs failed unstarted); Intel ones build the same app.
-    runs-on: macos-15-intel
+    # GitHub drops a job after 15 minutes without a free Mac, so ask for several
+    # kinds at once: any one of them builds the same app.
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-15-intel, macos-26-intel, macos-15]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 60
     env:
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.picowhoop.app' }}
@@ -81,7 +86,7 @@ jobs:
           zip -qry PicoWhoop.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: PicoWhoop-ipa
+          name: PicoWhoop-ipa-${{ matrix.mac }}
           path: PicoWhoop.ipa
           if-no-files-found: error
           retention-days: 14

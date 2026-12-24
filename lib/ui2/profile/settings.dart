@@ -1476,8 +1476,9 @@ class NotificationSettingsView extends StatelessWidget {
                           chevron: false,
                           onTap: () async {
                             final v = await _pickMinute(c, prefs.quietStartMin);
-                            if (v != null)
+                            if (v != null) {
                               set(prefs.copyWith(quietStartMin: v));
+                            }
                           },
                         ),
                         SetRow(

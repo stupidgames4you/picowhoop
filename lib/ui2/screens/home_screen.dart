@@ -46,7 +46,6 @@ import '../activity/day_strain.dart' show DayStrainDetail;
 import '../onboarding/pairing.dart' show PairingScreen;
 import '../profile/profile.dart';
 import '../ui2.dart';
-import '../strap_status.dart';
 import 'coach.dart';
 import 'day_timeline.dart' show DayTimelineScreen;
 import 'metric_detail.dart';
@@ -1886,8 +1885,9 @@ class _HomeScreenState extends State<HomeScreen> with RevisionReload {
         }
       }
     } catch (_) {
-      if (stillNewest(#home, t))
+      if (stillNewest(#home, t)) {
         setState(() => (_loading = false, _failed = true));
+      }
     }
   }
 
@@ -2467,8 +2467,7 @@ class _HomeScreenState extends State<HomeScreen> with RevisionReload {
         padding: pad,
         children: [
           if (rebuilt != null) ...[const SizedBox(height: S.x3), rebuilt],
-          if (_deriveProgressStrip(c, d, l) case final deriveStrip?)
-            deriveStrip,
+          ?_deriveProgressStrip(c, d, l),
 
           // ── the one observation Home is allowed to make ──
           //
@@ -2599,7 +2598,7 @@ class _HomeScreenState extends State<HomeScreen> with RevisionReload {
           ),
 
           if (d.computing) _computingCoverageBanner(c, d, l),
-          if (syncBanner != null) syncBanner,
+          ?syncBanner,
 
           if (bare)
             // A live workout holds derivation, so a bare day with a session open

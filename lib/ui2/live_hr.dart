@@ -37,7 +37,6 @@ import 'profile/devices.dart'
     show HealthSource, deviceIdOf, liveSources, rankSources;
 import 'screens/home_screen.dart' show prettyDay;
 import 'ui2.dart';
-import 'live_hr_window.dart';
 
 /// The newest stored reading, `{rec_ts, hr}`, or null when there is none.
 typedef StoredHrReader = Future<Map<String, dynamic>?> Function();

@@ -744,7 +744,7 @@ class HealthExporter {
       // Set only for the current export operation after the priority Apple
       // Bevel bundle (sleep + RHR + HRV) succeeds. The later bulk pass owns
       // cursor/retry bookkeeping but must not delete-and-rewrite its stages.
-      String? _priorityAppleSleepDate;
+      String? priorityAppleSleepDate;
 
       /// One day's bundle, or null if it is missing or undecodable. Never hold
       /// two of these at once.
@@ -897,7 +897,7 @@ class HealthExporter {
               newestFirstDays: [priorityDay],
               writeBevelInputs: _exportPriorityAppleBevelInputs,
               exportBulk: (priorityDate) async {
-                _priorityAppleSleepDate = priorityDate;
+                priorityAppleSleepDate = priorityDate;
                 bulkDone = await exportBulk(null);
               },
             );
@@ -908,7 +908,7 @@ class HealthExporter {
           // One refused type (HRV switched off in Health, say) must not hold
           // every other day hostage. The bulk pass retries this night and
           // records the failure against it alone.
-          _priorityAppleSleepDate = null;
+          priorityAppleSleepDate = null;
           return exportBulk(null);
         }
         return exportBulk(null);
@@ -977,7 +977,7 @@ class HealthExporter {
               date,
               bundle,
               androidSleepAlreadyWritten: date == androidSleepAlreadyWritten,
-              appleSleepAlreadyWritten: date == _priorityAppleSleepDate,
+              appleSleepAlreadyWritten: date == priorityAppleSleepDate,
             ); // delete-then-write (idempotent)
             if (ok) {
               if (finalized) {

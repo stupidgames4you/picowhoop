@@ -457,7 +457,7 @@ void main() {
         final dir = await databaseFactory.getDatabasesPath();
         await File(src).copy(p.join(dir, name));
 
-        final db = await LocalDb.instance;
+        await LocalDb.instance;
         expect(await _columns('decoded_onehz'), contains('ambient_raw'));
         expect(await _columns('sessions'), contains('trace_json'));
         expect(await _columns('sessions'), contains('trace_samples'));

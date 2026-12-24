@@ -139,10 +139,12 @@ class _OpticalCaptureScreenState extends State<OpticalCaptureScreen> {
   }
 
   Future<void> _start() async {
+    // Read before the wait: the screen may be closed by the time it ends.
+    final app = context.read<AppState>();
     final now = DateTime.now().millisecondsSinceEpoch;
     setState(() => _sessions = [_Capture(now), ..._sessions]);
     await _save();
-    unawaited(context.read<AppState>().syncNow());
+    unawaited(app.syncNow());
     await _readRows();
   }
 

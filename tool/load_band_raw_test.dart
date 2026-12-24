@@ -7,7 +7,7 @@
 //
 // Skipped unless both are set. The source is opened read-only; OUT_DB must not
 // exist yet. Nothing talks to a band: the link is a stub that swallows writes.
-// ignore_for_file: avoid_print
+// ignore_for_file: avoid_print, invalid_use_of_visible_for_testing_member
 
 import 'dart:io';
 import 'dart:typed_data';
