@@ -587,6 +587,21 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
     }
   }
 
+  // The same nightly value in degrees: tenths from a WHOOP 4 (`whoop4SkinTemp`),
+  // hundredths from a WHOOP 5. Any other band's unit is not known here.
+  final tempPerDegree = switch (d.deviceFamily) {
+    'gen4' => 10.0,
+    'gen5' => 100.0,
+    _ => null,
+  };
+  final double? skinTempC = skinTempAdc == null || tempPerDegree == null
+      ? null
+      : skinTempAdc / tempPerDegree;
+  final double? skinTempDeltaC =
+      skinTempC == null || d.skinTempAdcHistory.length < 3
+      ? null
+      : skinTempC - _median(d.skinTempAdcHistory) / tempPerDegree!;
+
   // ── READINESS (the canonical composite, baseline-dependent) ───────────────
   final lnToday = (sleepSessionRmssd != null && sleepSessionRmssd > 0)
       ? math.log(sleepSessionRmssd)
@@ -1056,8 +1071,8 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
       // _skinTempFor / _skinTempUnit for the read-side gate.
       'inputs_used': const ['skin_temp_cand', 'skin_temp_c'],
       'note':
-          'relative deviation (z) vs your baseline; raw sensor units, '
-          'never an absolute °C',
+          'relative deviation (z) vs your own nights; wrist skin, not body '
+          'temperature',
     },
   };
 
@@ -1416,6 +1431,11 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
       // still null in the ≤3-day bootstrap), so the series fills and z starts
       // computing from ~day 4. This is the series _attachHistory must feed back.
       'skin_temp_night': skinTempAdc,
+      // Estimated wrist skin temperature, and its change from the wearer's own
+      // nights once three are known.
+      'skin_temp_celsius': skinTempC == null ? null : _round(skinTempC, 2),
+      'skin_temp_delta_c':
+          skinTempDeltaC == null ? null : _round(skinTempDeltaC, 2),
       // WH-11a — the fraction of the sleep window the temp channel actually
       // covered. Emitted, NOT gated on: no floor is defensible until we have
       // looked at what this reads on real nights.

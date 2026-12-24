@@ -232,6 +232,8 @@ void main() {
       required List<String> stages,
       String sleepSource = 'auto',
       int tempEvery = 1,
+      int temp = 3000,
+      List<double> tempHistory = const [],
       String? deviceFamily = 'gen4',
     }) {
       final n = stages.length;
@@ -247,8 +249,9 @@ void main() {
         sleepRrMs: const [],
         // One temp sample every `tempEvery` seconds; 0 is the absent sentinel.
         sleepSkinTemp: <int>[
-          for (var i = 0; i < n; i++) i % tempEvery == 0 ? 3000 : 0,
+          for (var i = 0; i < n; i++) i % tempEvery == 0 ? temp : 0,
         ],
+        skinTempAdcHistory: tempHistory,
         sleepJson: {
           'tst_sec': n,
           'in_bed_sec': n,
@@ -325,6 +328,26 @@ void main() {
         ))['sol_sec'],
         isNull,
       );
+    });
+
+    test('skin temperature is given in degrees, with its change from normal',
+        () {
+      Map<String, dynamic> of(String? family, int temp, List<double> history) =>
+          (bundleFor(
+            stages: List<String>.filled(7200, 'light'),
+            deviceFamily: family,
+            temp: temp,
+            tempHistory: history,
+          )['scalars'] as Map)
+              .cast<String, dynamic>();
+      final gen4 = of('gen4', 345, const [341, 342, 343]);
+      expect(gen4['skin_temp_celsius'], 34.5);
+      expect(gen4['skin_temp_delta_c'], closeTo(0.3, 1e-9));
+      expect(gen4['skin_temp_z'], closeTo(1.5, 1e-9),
+          reason: 'three near-identical nights must not make 0.3 look extreme');
+      expect(of('gen5', 3450, const [])['skin_temp_celsius'], 34.5);
+      expect(of('gen4', 345, const [341, 342])['skin_temp_delta_c'], isNull);
+      expect(of(null, 345, const [])['skin_temp_celsius'], isNull);
     });
 
     // How much of "last night" a nightly skin temperature is actually made of.

@@ -380,10 +380,11 @@ const _specs = <String, MetricSpec>{
         'units, so they are not charted together.',
     suppressFix: 'Shown tonight on Vitals',
     method:
-        'The night\'s mean raw sensor reading, expressed as distance from '
-        'your own recent nights. There is no conversion to degrees anywhere in '
-        'the path.',
-    citation: 'Relative only — uncalibrated ADC',
+        'The middle reading of the night from the band\'s thermometer, and '
+        'its change from your own recent nights. It is wrist skin under the '
+        'strap, so bedding and room temperature move it. It is not body '
+        'temperature and cannot tell you whether you have a fever.',
+    citation: 'Estimated — not checked against another thermometer',
     requires: {InputSignal.skinTempRaw},
   ),
   // `spo2`, `odi_per_hour` and `strain_effort` used to live here as cards that

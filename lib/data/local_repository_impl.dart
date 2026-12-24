@@ -877,6 +877,8 @@ class LocalRepositoryImpl extends LocalRepository {
   Future<Map<String, dynamic>> _skinTempBlock(Map<String, dynamic> b) async {
     final stableNights = await _stableSkinTempNights();
     final phase = TemperatureCalibration.phaseFor(stableNights).name;
+    final celsius = _scalar(b, 'skin_temp_celsius');
+    final deltaC = _scalar(b, 'skin_temp_delta_c');
     final z = LocalDb.isOldSkinTemp(
             _scalar(b, 'skin_temp_adc'), _scalar(b, 'skin_temp_night'))
         ? null
@@ -895,6 +897,8 @@ class LocalRepositoryImpl extends LocalRepository {
         'tier': (env?['tier'] as String?) ?? ana.Tier.relative,
         'inputs_used': env?['inputs_used'] ?? const ['skin_temp_cand'],
         'note': ?env?['note'],
+        'celsius': ?celsius,
+        'delta_c': ?deltaC,
         'calibration_phase': phase,
         'calibration_nights': stableNights,
         'calibration_label': TemperatureCalibration.label(stableNights),
@@ -909,6 +913,7 @@ class LocalRepositoryImpl extends LocalRepository {
     return {
       'value': null,
       'note': 'need_baseline:have=$rawNights,need=3',
+      'celsius': ?celsius,
       'calibration_phase': phase,
       'calibration_nights': stableNights,
       'calibration_label': TemperatureCalibration.label(stableNights),

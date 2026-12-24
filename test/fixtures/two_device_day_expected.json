@@ -2047,7 +2047,7 @@
           "skin_temp_cand",
           "skin_temp_c"
         ],
-        "note": "relative deviation (z) vs your baseline; raw sensor units, never an absolute °C"
+        "note": "relative deviation (z) vs your own nights; wrist skin, not body temperature"
       }
     },
     "stress": {
@@ -5277,6 +5277,8 @@
       "resp_rate": 12.265550239234448,
       "skin_temp_z": null,
       "skin_temp_night": 30005.0,
+      "skin_temp_celsius": 3000.5,
+      "skin_temp_delta_c": null,
       "skin_temp_coverage_frac": 0.7499,
       "skin_temp_settled_frac": null,
       "sdnn": 14.141480728476779,

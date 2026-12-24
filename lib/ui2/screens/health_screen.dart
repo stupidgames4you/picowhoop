@@ -1299,6 +1299,10 @@ class _HealthScreenState extends State<HealthScreen> with RevisionReload {
     final skinTempCal = skinTempRaw is Map
         ? skinTempRaw['calibration_label']?.toString()
         : null;
+    final skinC = skinTempRaw is Map ? skinTempRaw['celsius'] as num? : null;
+    final skinDeltaC = skinTempRaw is Map
+        ? skinTempRaw['delta_c'] as num?
+        : null;
     final rmssd = v.hrv['rmssd'] as num?;
     // MetricRow, not a private copy of it. The one this screen used to grow
     // stacked the value over its qualifier in a shrink-wrapped column, so
@@ -1325,7 +1329,26 @@ class _HealthScreenState extends State<HealthScreen> with RevisionReload {
           sub: l?.healthSubAsleep ?? 'Asleep',
           unit: 'br/min',
         ),
-      if (skinTemp.value != null)
+      if (skinC != null)
+        MetricRow(
+          LucideIcons.thermometer,
+          C.orange,
+          l?.healthRowSkinTemp ?? 'Skin temperature',
+          skinC.toStringAsFixed(1),
+          sub: [
+            'Wrist skin, estimated',
+            if (skinDeltaC != null)
+              '${skinDeltaC < 0 ? '−' : '+'}'
+                  '${skinDeltaC.abs().toStringAsFixed(1)} °C '
+                  '${l?.healthVsOwnNights ?? 'vs your own nights'}'
+            else
+              ?skinTempCal,
+            if (tempNight != null) prettyDay(tempNight, l),
+          ].join(' · '),
+          unit: '°C',
+          onTap: () => go(c, const MetricDetail('skin_temp')),
+        )
+      else if (skinTemp.value != null)
         // NAME THE QUANTITY. This is `skin_temp_z` — standard deviations from
         // the user's own baseline. It printed signed and unitless beside a
         // heart rate in bpm, so it read as °C; and the sleep scrub's

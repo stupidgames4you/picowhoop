@@ -34,6 +34,9 @@ void main() {
   test('reads the temperature field, and nothing from another layout', () {
     expect(whoop4SkinTemp(proto.hexToBytes(_v24)), 350);
     expect(whoop4SkinTemp(proto.hexToBytes(_otherLayout)), isNull);
+    // The second thermometer reads 34.0; at 24.0 the two cannot both be right.
+    final disagree = _v24.replaceRange(30, 34, 'f000');
+    expect(whoop4SkinTemp(proto.hexToBytes(disagree)), isNull);
     expect(decodeSubstrate([_v24]).skinTemp, [350]);
     expect(decodeSubstrate([_otherLayout]).skinTemp, [0]);
   });

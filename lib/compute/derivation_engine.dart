@@ -1630,6 +1630,7 @@ import 'substrate.dart';
 //      (`whoop4SkinTemp`), not the u16 beside it that follows ambient light.
 //      The nightly value is a median under a NEW key, `skin_temp_night`, so no
 //      old count can enter the baseline, and old deviations are not shown.
+//      `skin_temp_celsius` and `skin_temp_delta_c` give it in degrees.
 //      Readiness takes no temperature from this band until a settle band for
 //      the new field has been measured.
 const int kAlgoVersion = 88;
