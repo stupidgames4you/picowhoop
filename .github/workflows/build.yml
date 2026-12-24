@@ -1,0 +1,40 @@
+name: iloader with Health
+on:
+  push:
+    branches: [iloader-health]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: nab138/iloader
+          ref: 0e2586b298fb44c30017159033fb30fc037546cc
+          path: iloader
+      - name: Patch
+        run: |
+          curl -sSfL https://static.crates.io/crates/isideload/isideload-0.6.3.crate | tar xz
+          python patch.py iloader isideload-0.6.3
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - run: choco install strawberryperl make --no-progress
+        shell: pwsh
+      - uses: oven-sh/setup-bun@v2
+      - name: Build
+        working-directory: iloader
+        run: |
+          bun i --frozen-lockfile
+          bunx tauri build --no-bundle
+          sha256sum src-tauri/target/release/*.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: iloader-health
+          path: iloader/src-tauri/target/release/iloader*.exe
+          if-no-files-found: error
