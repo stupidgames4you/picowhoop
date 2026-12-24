@@ -21,7 +21,8 @@ permissions:
 
 jobs:
   ios:
-    runs-on: macos-26
+    # macos-26 machines were queueing without end; this image has recent Xcodes.
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.picowhoop.app' }}
@@ -30,6 +31,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Use the newest stable Xcode
+        run: |
+          set -euo pipefail
+          XCODE=$(ls -d /Applications/Xcode_[0-9]*.app | grep -viE 'beta|rc|candidate' | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.47.4'
