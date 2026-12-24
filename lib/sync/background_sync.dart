@@ -57,6 +57,7 @@ import 'band_ownership.dart';
 import 'high_freq_wake_window.dart';
 import 'paired_device.dart';
 import 'sync_policy.dart';
+import '../notify/silent_band.dart';
 
 /// Load the local profile (no Provider in the headless isolate).
 Future<Profile> _loadProfile() async {
@@ -91,6 +92,7 @@ Future<bool> runHeadlessSync({BandLease? lease}) async {
   try {
     final paired = await PairedDevice.load();
     if (paired == null) {
+      await SilentBand.cancel();
       debugPrint('[bgsync] not paired — nothing to do.');
       return true;
     }
@@ -170,7 +172,15 @@ Future<bool> runHeadlessSync({BandLease? lease}) async {
       // background window short, the offload persists what it got (flush-before-ACK)
       // and the next wake resumes from the (now-advanced) cursor. No live streams
       // (battery): connect → listen → store → ACK → derive → disconnect.
-      await engine.runSync();
+      final report = await engine.runSync();
+      if (report.records > 0) {
+        final ts = await LocalDb.getCursorInt('rec_ts_hw');
+        if (ts != null) {
+          try {
+            await SilentBand.arm(DateTime.fromMillisecondsSinceEpoch(ts * 1000), paired: true);
+          } catch (_) {}
+        }
+      }
       // Feature 1's arming engine, headless half: "on every successful
       // connect AND after each headless sync". No AppState here, so the
       // schedule read and the `alarm_epoch` persistence go straight through

@@ -92,17 +92,6 @@ class _DroppingSink implements DeviceAlertSink {
   Future<void> cancel(int id) async {}
 }
 
-/// A store whose reads always fail — e.g. SharedPreferences unavailable during a
-/// headless wake. Alerts must degrade to "no persisted history", not stop.
-class _ThrowingStore implements DeviceAlertStore {
-  @override
-  Future<int?> readInt(String key) async => throw StateError('unavailable');
-
-  @override
-  Future<void> writeInt(String key, int value) async =>
-      throw StateError('unavailable');
-}
-
 /// Strap timestamp [ageSec] seconds in the past, relative to the wall clock the
 /// production code reads.
 int tsAged(int ageSec) =>
@@ -220,225 +209,13 @@ void main() {
     });
   });
 
-  group('DeviceAlerts charging', () {
-    late _FakeSink sink;
-    late _FakeStore store;
-
-    setUp(() {
-      sink = _FakeSink();
-      store = _FakeStore();
-    });
-
-    DeviceAlerts alerts() => DeviceAlerts(sink: sink, store: store);
-
-    test('a live plug-in notifies exactly once', () async {
-      final a = alerts();
-      a.onDeviceState(charging: true, chargingTs: tsAged(2));
-      await a.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-
-      // Later updates carry the same unchanged charging flag.
-      a.onDeviceState(batteryPct: 40, charging: true, chargingTs: tsAged(2));
-      a.onDeviceState(batteryPct: 41, charging: true, chargingTs: tsAged(2));
-      await a.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-    });
-
-    test('an hours-old replayed chargingOn never notifies', () async {
-      final a = alerts();
-      a.onDeviceState(charging: true, chargingTs: tsAged(8 * 3600));
-      await a.settled;
-      expect(sink.countOf(NotificationService.idCharging), 0);
-    });
-
-    test('the reported #179 loop: replay after removal, across restarts',
-        () async {
-      // Morning: the puck really does go on → one legitimate alert.
-      final morning = alerts();
-      final chargeTs = tsAged(4);
-      morning.onDeviceState(charging: true, chargingTs: chargeTs);
-      await morning.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-
-      // Charger removed.
-      morning.onDeviceState(charging: false, chargingTs: tsAged(1));
-      await morning.settled;
-      expect(sink.cancelled, contains(NotificationService.idCharging));
-
-      // The strap re-sends the SAME chargingOn (measured: up to 4x, each with a
-      // different frame seq so nothing upstream de-dupes them).
-      for (var i = 0; i < 4; i++) {
-        morning.onDeviceState(charging: true, chargingTs: chargeTs);
-        morning.onDeviceState(charging: false, chargingTs: chargeTs + 1);
-        await morning.settled;
-      }
-      expect(sink.countOf(NotificationService.idCharging), 1);
-
-      // Android recreates the process repeatedly; each restart used to re-arm
-      // the alert and the next replay buzzed again.
-      for (var i = 0; i < 5; i++) {
-        final restarted = alerts();
-        restarted.onDeviceState(charging: true, chargingTs: chargeTs);
-        await restarted.settled;
-      }
-      expect(sink.countOf(NotificationService.idCharging), 1);
-    });
-
-    test('a genuinely new charge session still notifies after a restart',
-        () async {
-      final first = alerts();
-      first.onDeviceState(charging: true, chargingTs: tsAged(600));
-      await first.settled;
-      first.onDeviceState(charging: false, chargingTs: tsAged(500));
-      await first.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-
-      final later = alerts(); // new process, same persisted store
-      later.onDeviceState(charging: true, chargingTs: tsAged(3));
-      await later.settled;
-      expect(sink.countOf(NotificationService.idCharging), 2);
-    });
-
-    test('charging off clears the card even on a fresh process', () async {
-      final a = alerts();
-      // _wasCharging is null here — a restart while the card sits in the tray.
-      a.onDeviceState(charging: false, chargingTs: tsAged(5));
-      await a.settled;
-      expect(sink.cancelled, contains(NotificationService.idCharging));
-    });
-
-    test('an unset strap RTC notifies once, then holds off', () async {
-      final a = alerts();
-      a.onDeviceState(charging: true, chargingTs: 0);
-      await a.settled;
-      a.onDeviceState(charging: false, chargingTs: 0);
-      await a.settled;
-      a.onDeviceState(charging: true, chargingTs: 0);
-      await a.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-    });
-
-    test('a replayed chargingOff does not clear a live Charging card',
-        () async {
-      final a = alerts();
-      a.onDeviceState(charging: true, chargingTs: tsAged(3));
-      await a.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-
-      // The strap replays a chargingOff from a PREVIOUS session while the band
-      // is genuinely on the charger right now.
-      a.onDeviceState(charging: false, chargingTs: tsAged(9 * 3600));
-      await a.settled;
-      expect(sink.cancelled, isNot(contains(NotificationService.idCharging)));
-
-      // The real removal still clears it.
-      a.onDeviceState(charging: false, chargingTs: tsAged(2));
-      await a.settled;
-      expect(sink.cancelled, contains(NotificationService.idCharging));
-    });
-
-    test('a stale on/off pair does not swallow the next genuine plug-in',
-        () async {
-      final a = alerts();
-      // Whole backlogged charge session replayed at once — neither announces.
-      a.onDeviceState(charging: true, chargingTs: tsAged(9 * 3600));
-      a.onDeviceState(charging: false, chargingTs: tsAged(8 * 3600));
-      await a.settled;
-      expect(sink.countOf(NotificationService.idCharging), 0);
-
-      // A stale chargingOn re-opens the cancel latch; the stale chargingOff that
-      // follows must still not clear a card. Pinned because the interaction
-      // between the two latches is subtle enough to break silently.
-      expect(sink.cancelled, isNot(contains(NotificationService.idCharging)));
-
-      // The band really goes on the charger now.
-      a.onDeviceState(charging: true, chargingTs: tsAged(2));
-      await a.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-    });
-
-    test('a failing sink still lets the announcement persist', () async {
-      // Presentation and persistence must not take each other down: a throwing
-      // plugin used to skip the writes below it, so the session re-announced
-      // after a restart.
-      final failing = _ThrowingSink();
-      final a = DeviceAlerts(sink: failing, store: store);
-      a.onDeviceState(charging: true, chargingTs: tsAged(3));
-      await a.settled;
-      expect(failing.attempts, 1);
-      expect(store.values[DeviceAlerts.debugLastChargeWallKey], isNotNull);
-      expect(store.values[DeviceAlerts.debugLastChargeTsKey], isNotNull);
-
-      // A restart therefore knows the session was already announced.
-      final restarted = DeviceAlerts(sink: sink, store: store);
-      restarted.onDeviceState(charging: true, chargingTs: tsAged(3));
-      await restarted.settled;
-      expect(sink.countOf(NotificationService.idCharging), 0);
-    });
-
-    test('an untimed announce clears the identity high-water', () async {
-      // A session announced with no usable clock has no identity of its own.
-      // Keeping the previous high-water would let it judge a session it knows
-      // nothing about and silently swallow a real confirmation.
-      // A session announced two hours ago, whose strap timestamp landed at the
-      // top of the allowed slightly-ahead-of-phone tolerance.
-      store.values[DeviceAlerts.debugLastChargeTsKey] = tsAged(-240);
-      store.values[DeviceAlerts.debugLastChargeWallKey] = tsAged(2 * 3600);
-
-      // RTC lost → announced via the untimed path (past the untimed cooldown).
-      final untimed = alerts();
-      untimed.onDeviceState(charging: true, chargingTs: 0);
-      await untimed.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-      expect(store.values[DeviceAlerts.debugLastChargeTsKey], 0);
-
-      // RTC restored. This session is genuinely new, but its timestamp is BELOW
-      // the old high-water, so an uncleared identity check would suppress it.
-      final restored = alerts();
-      restored.onDeviceState(charging: true, chargingTs: tsAged(5));
-      await restored.settled;
-      expect(sink.countOf(NotificationService.idCharging), 2);
-    });
-
-    test('a broken store never re-announces the same session', () async {
-      // Persistence is dead, so only the in-process latches stand between the
-      // strap's re-sends and a repeat. They must be committed before the I/O
-      // that throws (AGENTS.md 4.3).
-      final a = DeviceAlerts(sink: sink, store: _ThrowingStore());
-      final ts = tsAged(3);
-      for (var i = 0; i < 4; i++) {
-        a.onDeviceState(charging: true, chargingTs: ts);
-        await a.settled;
-      }
-      expect(sink.countOf(NotificationService.idCharging), 1);
-    });
-
-    test('a broken store degrades to working alerts, not silence', () async {
-      // The restore future is memoised, so a failure that escaped would be
-      // re-thrown on every later update and kill alerts for the whole process.
-      final a = DeviceAlerts(sink: sink, store: _ThrowingStore());
-      a.onDeviceState(charging: true, chargingTs: tsAged(2));
-      await a.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-
-      a.onDeviceState(charging: false, chargingTs: tsAged(1));
-      await a.settled;
-      a.onDeviceState(batteryPct: 12);
-      await a.settled;
-      expect(sink.countOf(NotificationService.idLowBattery), 1);
-    });
-
-    test('a burst arriving before the restore resolves notifies once',
-        () async {
-      final a = alerts();
-      final ts = tsAged(2);
-      // No await between them: both enter while the persisted read is in flight.
-      a.onDeviceState(charging: true, chargingTs: ts);
-      a.onDeviceState(charging: true, chargingTs: ts);
-      a.onDeviceState(charging: true, chargingTs: ts);
-      await a.settled;
-      expect(sink.countOf(NotificationService.idCharging), 1);
-    });
+  // Charging is no longer an allowed notification.
+  test('charging does not show a notification', () async {
+    final sink = _FakeSink();
+    final alerts = DeviceAlerts(sink: sink, store: _FakeStore());
+    alerts.onDeviceState(batteryPct: 10, charging: true, chargingTs: tsAged(2));
+    await alerts.settled;
+    expect(sink.events, isEmpty);
   });
 
   group('DeviceAlerts low battery', () {
@@ -623,7 +400,7 @@ void main() {
       a.onDeviceState(batteryPct: 12, charging: false, chargingTs: tsAged(2));
       await a.settled;
 
-      expect(sink.events, hasLength(2));
+      expect(sink.events, hasLength(1));
       for (final e in sink.events) {
         expect(e.category, NotifCategory.device);
         // Quiet hours apply: a flat band can wait until morning.
@@ -632,7 +409,6 @@ void main() {
         expect(e.route, '/profile');
         expect(e.date, isNotEmpty);
       }
-      expect(sink.events.first.osId, NotificationService.idCharging);
       expect(sink.events.last.osId, NotificationService.idLowBattery);
     });
 

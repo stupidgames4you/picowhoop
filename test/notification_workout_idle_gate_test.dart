@@ -12,12 +12,15 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:openstrap_edge/notify/notification_center.dart';
 import 'package:openstrap_edge/notify/notification_event.dart';
 import 'package:openstrap_edge/notify/notification_prefs.dart';
 import 'package:openstrap_edge/notify/tap_router.dart';
 
-NotificationEvent idleEvent(
-    {NotifPriority priority = NotifPriority.normal, String? route}) {
+NotificationEvent idleEvent({
+  NotifPriority priority = NotifPriority.normal,
+  String? route,
+}) {
   return NotificationEvent(
     dedupeKey: 'w123:workout_idle',
     category: NotifCategory.reminders,
@@ -38,8 +41,10 @@ void main() {
     test('the idle nudge is a prompt', () {
       expect(classOf(idleEvent()), NotifClass.prompt);
       // An id-carrying payload resolves through routePath.
-      expect(classOf(idleEvent(route: '$kRouteWorkoutIdle?id=w123')),
-          NotifClass.prompt);
+      expect(
+        classOf(idleEvent(route: '$kRouteWorkoutIdle?id=w123')),
+        NotifClass.prompt,
+      );
     });
 
     test('a low-priority event on the same route stays dropped', () {
@@ -48,27 +53,31 @@ void main() {
 
     test('other reminders events do not ride in on the new sanction', () {
       NotificationEvent ev(String route) => NotificationEvent(
-            dedupeKey: '2026-08-25:x',
-            category: NotifCategory.reminders,
-            title: 'x',
-            body: '',
-            date: '2026-08-25',
-            route: route,
-          );
+        dedupeKey: '2026-08-25:x',
+        category: NotifCategory.reminders,
+        title: 'x',
+        body: '',
+        date: '2026-08-25',
+        route: route,
+      );
       expect(classOf(ev('/workouts')), isNull);
       expect(classOf(ev('${kRouteWorkoutIdle}X')), isNull); // prefix games fail
     });
   });
 
   group('shouldFireOs', () {
-    test('fires by default outside quiet hours — reminders default on', () async {
-      final prefs = await NotificationPrefs.load();
-      expect(prefs.shouldFireOs(idleEvent(), 12 * 60), isTrue);
-    });
+    test(
+      'workout idle prompts are refused even when reminders are enabled',
+      () async {
+        SharedPreferences.setMockInitialValues({'notif_reminders': true});
+        expect(await NotificationCenter.instance.emit(idleEvent()), isFalse);
+      },
+    );
 
     test('the reminders category toggle is its off switch', () async {
-      final prefs =
-          (await NotificationPrefs.load()).copyWith(remindersEnabled: false);
+      final prefs = (await NotificationPrefs.load()).copyWith(
+        remindersEnabled: false,
+      );
       expect(prefs.shouldFireOs(idleEvent(), 12 * 60), isFalse);
     });
 
@@ -83,9 +92,13 @@ void main() {
   test('the tap lands on the Workouts tab, where the live session bar is', () {
     final t = resolveTapRoute(kRouteWorkoutIdle);
     expect(t.tab, 4);
-    expect(t.screen, isNull,
-        reason: 'the tab IS the destination — this route has no sub-screen '
-            'to push (app.dart\'s screenForRoute answers null for it), so it '
-            'is a tab route, not a screen route');
+    expect(
+      t.screen,
+      isNull,
+      reason:
+          'the tab IS the destination — this route has no sub-screen '
+          'to push (app.dart\'s screenForRoute answers null for it), so it '
+          'is a tab route, not a screen route',
+    );
   });
 }

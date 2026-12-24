@@ -22,7 +22,8 @@ import 'package:openstrap_edge/data/day_label.dart';
 import 'package:openstrap_edge/notify/fired_keys.dart';
 import 'package:openstrap_edge/notify/notification_center.dart';
 import 'package:openstrap_edge/notify/notification_event.dart';
-import 'package:openstrap_edge/notify/tap_router.dart';
+import 'package:openstrap_edge/notify/notification_service.dart';
+import 'package:openstrap_edge/notify/silent_band.dart';
 
 /// Records every event handed to the OS layer so tests can assert call counts.
 class _FakeSink {
@@ -31,7 +32,10 @@ class _FakeSink {
 
   _FakeSink({this.grant = true});
 
-  Future<bool> call(NotificationEvent e, {bool allowPermissionPrompt = true}) async {
+  Future<bool> call(
+    NotificationEvent e, {
+    bool allowPermissionPrompt = true,
+  }) async {
     if (!grant) return false;
     shown.add(e);
     return true;
@@ -53,7 +57,10 @@ class _GatedSink {
   /// Completes when the first emit reaches (enters) the present call.
   Future<void> get entered => _entered.future;
 
-  Future<bool> call(NotificationEvent e, {bool allowPermissionPrompt = true}) async {
+  Future<bool> call(
+    NotificationEvent e, {
+    bool allowPermissionPrompt = true,
+  }) async {
     calls++;
     keys.add(e.dedupeKey);
     if (!_entered.isCompleted) _entered.complete();
@@ -81,7 +88,8 @@ final String _today = todayLabel();
 final String _tomorrow = _dayLabelOffset(1);
 
 String _dayLabelOffset(int days) {
-  final d = DateTime.now().add(Duration(days: days));
+  final today = DateTime.now();
+  final d = DateTime(today.year, today.month, today.day + days, 12);
   return '${d.year.toString().padLeft(4, '0')}-'
       '${d.month.toString().padLeft(2, '0')}-'
       '${d.day.toString().padLeft(2, '0')}';
@@ -89,299 +97,122 @@ String _dayLabelOffset(int days) {
 
 NotificationEvent _ev(
   String dedupeKey, {
-  NotifCategory category = NotifCategory.health,
+  NotifCategory category = NotifCategory.device,
   NotifPriority priority = NotifPriority.critical,
   String? date,
-}) =>
-    NotificationEvent(
-      dedupeKey: dedupeKey,
-      category: category,
-      priority: priority,
-      title: 't',
-      body: 'b',
-      date: date ?? _today,
-    );
+}) => NotificationEvent(
+  dedupeKey: dedupeKey,
+  category: category,
+  osId: NotificationService.idLowBattery,
+  priority: priority,
+  title: 't',
+  body: 'b',
+  date: date ?? _today,
+);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   final center = NotificationCenter.instance;
   late Future<bool> Function(NotificationEvent, {bool allowPermissionPrompt})
-      original;
+  original;
 
   setUp(() {
     // Quiet hours off + all categories on, so gating never interferes with the
     // dedupe-focused tests (the gating tests set their own values).
     SharedPreferences.setMockInitialValues({'notif_quiet_enabled': false});
     original = center.presentSink;
+    final now = DateTime.now();
+    center.clock = () => DateTime(now.year, now.month, now.day, 12);
   });
 
   tearDown(() {
     center.presentSink = original;
+    center.clock = DateTime.now;
   });
 
-  group('emit dedupe (issue #136)', () {
-    test('same dedupeKey fires the OS notification exactly once', () async {
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-
-      final e = _ev('$_today:irregular');
-      await center.emit(e);
-      await center.emit(e); // re-derive would re-emit the same key
-      await center.emit(e);
-
-      expect(sink.shown.length, 1);
-    });
-
-    test('a different (next-day) key fires again', () async {
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-
-      await center.emit(_ev('$_today:irregular', date: _today));
-      await center.emit(_ev('$_tomorrow:irregular', date: _tomorrow));
-
-      expect(sink.shown.length, 2);
+  group('daily band alert guard', () {
+    test('same day presents once and survives a new sink', () async {
+      final first = _FakeSink();
+      center.presentSink = first.call;
+      expect(await center.emit(_ev('$_today:battery')), isTrue);
       expect(
-        sink.shown.map((e) => e.dedupeKey),
-        containsAll(['$_today:irregular', '$_tomorrow:irregular']),
+        await const FiredKeyStore().hasFired(bandAlertDayKey(center.clock())),
+        isTrue,
       );
+      final restarted = _FakeSink();
+      center.presentSink = restarted.call;
+      expect(await center.emit(_ev('$_today:another')), isFalse);
+      expect(first.shown.length, 1);
+      expect(restarted.shown, isEmpty);
     });
 
-    test('the guard survives via SharedPreferences (restart-safe)', () async {
-      // First "session": key fires once and is recorded to SharedPreferences —
-      // the same on-disk store that survives an app restart on-device.
-      final sink1 = _FakeSink();
-      center.presentSink = sink1.call;
-      await center.emit(_ev('$_today:illness'));
-      expect(sink1.shown.length, 1);
-
-      // Second "session": same persisted store — the key is still remembered,
-      // so it must NOT fire again.
-      final sink2 = _FakeSink();
-      center.presentSink = sink2.call;
-      await center.emit(_ev('$_today:illness'));
-      expect(sink2.shown, isEmpty);
+    test('next day may present again', () async {
+      final sink = _FakeSink();
+      center.presentSink = sink.call;
+      expect(await center.emit(_ev('$_today:battery')), isTrue);
+      final today = DateTime.now();
+      final d = DateTime(today.year, today.month, today.day + 1, 12);
+      center.clock = () => DateTime(d.year, d.month, d.day, 12);
+      expect(
+        await center.emit(_ev('$_tomorrow:battery', date: _tomorrow)),
+        isTrue,
+      );
+      expect(sink.shown.length, 2);
     });
 
-    test('a permission-denied no-op does not consume the key', () async {
-      // Present fails (permission denied) → key not recorded → a later grant
-      // still lets it fire.
-      final denied = _FakeSink(grant: false);
-      center.presentSink = denied.call;
-      await center.emit(_ev('$_today:temp'));
-
+    test('permission denial leaves the day free', () async {
+      center.presentSink = _FakeSink(grant: false).call;
+      expect(await center.emit(_ev('$_today:battery')), isFalse);
       final granted = _FakeSink();
       center.presentSink = granted.call;
-      await center.emit(_ev('$_today:temp'));
+      expect(await center.emit(_ev('$_today:battery')), isTrue);
       expect(granted.shown.length, 1);
     });
 
-    // DerivationEngine._runNotifications keys the day's health exception on its
-    // highest severity class, so an ESCALATION (plain → medical) gets through
-    // once. The reverse used to buzz too: the morning fires ':exception:medical'
-    // for a red illness flag, the evening re-derive de-escalates to "low
-    // readiness" and the plain ':exception' key was still unclaimed. It now
-    // burns the plain slot after a real medical present — this is that sequence.
-    test('a de-escalated re-derive does not buzz a second time', () async {
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-
-      expect(await center.emit(_ev('$_today:exception:medical')), isTrue);
-      await const FiredKeyStore().recordFired('$_today:exception');
-
-      await center.emit(_ev('$_today:exception'));
-      expect(sink.shown.length, 1);
-
-      // The other direction still works: tomorrow is a fresh day.
-      await center.emit(_ev('$_tomorrow:exception', date: _tomorrow));
-      expect(sink.shown.length, 2);
-    });
-  });
-
-  group('emit still respects gating', () {
-    test('a disabled category never presents (and is not recorded)', () async {
-      SharedPreferences.setMockInitialValues({'notif_health': false});
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-
-      await center.emit(_ev('$_today:illness', category: NotifCategory.health));
-      expect(sink.shown, isEmpty);
-
-      // Re-enabling the category later must let the key fire — the gate, not the
-      // dedupe guard, suppressed it, so no key should have been recorded.
-      expect(await const FiredKeyStore().hasFired('$_today:illness'), isFalse);
-    });
-
-    test('quiet hours suppress a non-critical event', () async {
-      // A window covering the whole day → now is always inside quiet hours.
-      SharedPreferences.setMockInitialValues({
-        'notif_quiet_enabled': true,
-        'notif_quiet_start': 0,
-        'notif_quiet_end': 1440,
-      });
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-
-      await center.emit(_ev(
-        '$_today:recovery',
-        category: NotifCategory.recovery,
-        priority: NotifPriority.normal,
-      ));
-      expect(sink.shown, isEmpty);
-    });
-
-    test('a critical event overrides quiet hours (default) and still fires once',
-        () async {
-      SharedPreferences.setMockInitialValues({
-        'notif_quiet_enabled': true,
-        'notif_quiet_start': 0,
-        'notif_quiet_end': 1440,
-      });
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-
-      final e = _ev('$_today:illness', priority: NotifPriority.critical);
-      await center.emit(e);
-      await center.emit(e);
-      expect(sink.shown.length, 1);
-    });
-  });
-
-  group('concurrent emit serialisation', () {
-    test('two overlapping emits of the SAME key present exactly once',
-        () async {
+    test('overlapping emits with different keys show once', () async {
       final sink = _GatedSink();
       center.presentSink = sink.call;
-
-      final e = _ev('$_today:irregular');
-      final f1 = center.emit(e);
-      final f2 = center.emit(e);
-      // Order on the sink's entry signal, not a timer: once the first emit is
-      // parked inside present, the second is provably held on the lock (it
-      // can't have reached the fired-key check), so exactly one entered.
+      final first = center.emit(_ev('$_today:a'));
+      final second = center.emit(_ev('$_today:b'));
       await sink.entered;
       expect(sink.calls, 1);
       sink.release();
-      await Future.wait([f1, f2]);
-
-      // Second emit saw the now-recorded key and never presented.
+      final results = await Future.wait([first, second]);
+      expect(results.where((shown) => shown).length, 1);
       expect(sink.calls, 1);
     });
 
-    test('two overlapping emits of DIFFERENT keys both record (no clobber)',
-        () async {
+    test('overlapping emits of the same key show once', () async {
       final sink = _GatedSink();
       center.presentSink = sink.call;
-
-      final f1 = center.emit(_ev('$_today:a'));
-      final f2 = center.emit(_ev('$_today:b'));
-      // First emit is parked inside present; the second is held on the lock, so
-      // its record-key write can only run after the first's — no interleaving.
+      final event = _ev('$_today:battery');
+      final first = center.emit(event);
+      final second = center.emit(event);
       await sink.entered;
+      expect(sink.calls, 1);
       sink.release();
-      await Future.wait([f1, f2]);
-
-      expect(sink.calls, 2);
-      // Independent per-key flags: neither key clobbered the other.
-      const store = FiredKeyStore();
-      expect(await store.hasFired('$_today:a'), isTrue);
-      expect(await store.hasFired('$_today:b'), isTrue);
-    });
-  });
-
-  group('stress-screen high-stress alert (now routed through emit)', () {
-    // The exact event stress_screen.dart builds: health category, default
-    // (normal) priority, no route. It used to call presentEvent directly,
-    // bypassing both the gate and the dedupe guard — now it goes through emit.
-    NotificationEvent highStress() => NotificationEvent(
-          dedupeKey: '$_today:high_stress',
-          category: NotifCategory.health,
-          title: 'High Stress Detected',
-          body: 'Your stress score is 82. Consider taking a moment to breathe.',
-          date: _today,
-        );
-
-    test('dedupes on repeat (was previously re-alerting per screen visit)',
-        () async {
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-      await center.emit(highStress());
-      await center.emit(highStress());
-      await center.emit(highStress());
-      expect(sink.shown.length, 1);
+      final results = await Future.wait([first, second]);
+      expect(results.where((shown) => shown).length, 1);
+      expect(sink.calls, 1);
     });
 
-    test('now respects quiet hours (normal priority, no longer bypassing)',
-        () async {
-      SharedPreferences.setMockInitialValues({
-        'notif_quiet_enabled': true,
-        'notif_quiet_start': 0,
-        'notif_quiet_end': 1440,
-      });
+    test('removed health and workout alerts are refused', () async {
       final sink = _FakeSink();
       center.presentSink = sink.call;
-      await center.emit(highStress());
+      expect(
+        await center.emit(
+          _ev('$_today:stress', category: NotifCategory.health),
+        ),
+        isFalse,
+      );
+      expect(
+        await center.emit(
+          _ev('$_today:workout', category: NotifCategory.reminders),
+        ),
+        isFalse,
+      );
       expect(sink.shown, isEmpty);
-    });
-  });
-
-  group('the auto-detected workout actually reaches the shade', () {
-    // The exact event derivation_engine builds for a detected bout. It was
-    // emitted on NotifCategory.recovery, which `classOf` maps to null, so
-    // `shouldFireOs` dropped it: the suggestion row was written on every derive
-    // and the user was never told, in any build. A test that only asserts the
-    // row exists passes on that broken code — this one asserts the OS saw it.
-    const sugId = '2026-08-19:1755625800';
-    NotificationEvent detected() => NotificationEvent(
-          dedupeKey: '$_today:$sugId:auto_workout',
-          category: NotifCategory.reminders,
-          title: 'Did you work out?',
-          body: 'We spotted ~42 min of elevated activity. Tap to log it.',
-          date: _today,
-          route: workoutSuggestionRoute(sugId),
-        );
-
-    test('it fires, and it carries the bout it is about', () async {
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-      expect(await center.emit(detected()), isTrue);
-      // The payload is what the OS hands back on the tap; the id has to survive
-      // it (the colon in the row id is percent-encoded in the query).
-      expect(routeId(sink.shown.single.route!), sugId);
-    });
-
-    test('one detected workout, one notification — never per derive pass',
-        () async {
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-      // Derivation re-detects the same bout on every drain and every 15-min
-      // background pass. The key is the suggestion id, so they all collapse.
-      for (var i = 0; i < 5; i++) {
-        await center.emit(detected());
-      }
-      expect(sink.shown.length, 1);
-    });
-
-    test('the auto-detect switch silences it', () async {
-      SharedPreferences.setMockInitialValues({
-        'notif_quiet_enabled': false,
-        'notif_auto_detect': false,
-      });
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-      expect(await center.emit(detected()), isFalse);
-      expect(sink.shown, isEmpty);
-    });
-
-    test('quiet hours silence it — it is a prompt, not the alarm', () async {
-      SharedPreferences.setMockInitialValues({
-        'notif_quiet_enabled': true,
-        'notif_quiet_start': 0,
-        'notif_quiet_end': 1440,
-      });
-      final sink = _FakeSink();
-      center.presentSink = sink.call;
-      expect(await center.emit(detected()), isFalse);
     });
   });
 
@@ -400,42 +231,51 @@ void main() {
       expect(await store.hasFired('a'), isTrue);
     });
 
-    test('independent per-key flags — a record never clobbers another key',
-        () async {
-      SharedPreferences.setMockInitialValues({});
-      const store = FiredKeyStore();
-      await store.recordFired('${dayOffset(0)}:a');
-      await store.recordFired('${dayOffset(0)}:b');
-      await store.recordFired('${dayOffset(0)}:a'); // repeat — idempotent no-op
-      expect(await store.hasFired('${dayOffset(0)}:a'), isTrue);
-      expect(await store.hasFired('${dayOffset(0)}:b'), isTrue);
-    });
+    test(
+      'independent per-key flags — a record never clobbers another key',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        const store = FiredKeyStore();
+        await store.recordFired('${dayOffset(0)}:a');
+        await store.recordFired('${dayOffset(0)}:b');
+        await store.recordFired(
+          '${dayOffset(0)}:a',
+        ); // repeat — idempotent no-op
+        expect(await store.hasFired('${dayOffset(0)}:a'), isTrue);
+        expect(await store.hasFired('${dayOffset(0)}:b'), isTrue);
+      },
+    );
 
-    test('prune drops date-prefixed flags older than the retention window',
-        () async {
-      // Seed a clearly-stale dated flag directly (bypassing recordFired, whose
-      // own prune would eat it immediately), plus a within-window one.
-      final stale = '${dayOffset(-(FiredKeyStore.retentionDays + 5))}:low_read';
-      final fresh = '${dayOffset(-1)}:low_read';
-      SharedPreferences.setMockInitialValues({
-        'notif_fired:$stale': true,
-        'notif_fired:$fresh': true,
-      });
-      const store = FiredKeyStore();
-      // Any record triggers a prune pass.
-      await store.recordFired('${dayOffset(0)}:trigger');
-      expect(await store.hasFired(stale), isFalse); // pruned
-      expect(await store.hasFired(fresh), isTrue); // retained
-    });
+    test(
+      'prune drops date-prefixed flags older than the retention window',
+      () async {
+        // Seed a clearly-stale dated flag directly (bypassing recordFired, whose
+        // own prune would eat it immediately), plus a within-window one.
+        final stale =
+            '${dayOffset(-(FiredKeyStore.retentionDays + 5))}:low_read';
+        final fresh = '${dayOffset(-1)}:low_read';
+        SharedPreferences.setMockInitialValues({
+          'notif_fired:$stale': true,
+          'notif_fired:$fresh': true,
+        });
+        const store = FiredKeyStore();
+        // Any record triggers a prune pass.
+        await store.recordFired('${dayOffset(0)}:trigger');
+        expect(await store.hasFired(stale), isFalse); // pruned
+        expect(await store.hasFired(fresh), isTrue); // retained
+      },
+    );
 
-    test('prune leaves undated keys (e.g. alarm_fired:<epoch>) untouched',
-        () async {
-      SharedPreferences.setMockInitialValues({
-        'notif_fired:alarm_fired:12345': true,
-      });
-      const store = FiredKeyStore();
-      await store.recordFired('${dayOffset(0)}:trigger');
-      expect(await store.hasFired('alarm_fired:12345'), isTrue);
-    });
+    test(
+      'prune leaves undated keys (e.g. alarm_fired:<epoch>) untouched',
+      () async {
+        SharedPreferences.setMockInitialValues({
+          'notif_fired:alarm_fired:12345': true,
+        });
+        const store = FiredKeyStore();
+        await store.recordFired('${dayOffset(0)}:trigger');
+        expect(await store.hasFired('alarm_fired:12345'), isTrue);
+      },
+    );
   });
 }

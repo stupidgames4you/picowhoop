@@ -701,6 +701,20 @@ class HealthExporter {
     }
   }
 
+  /// When the health store last accepted ALL of [date], or null. Only the
+  /// success branch of [exportAll] writes this stamp.
+  static Future<DateTime?> sentAt(String date) async {
+    final raw = await LocalDb.getCursor(_kRetryCursor);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final e = (jsonDecode(raw) as Map)[date];
+      final ms = e is Map ? (e['ok_ms'] as num?)?.toInt() : null;
+      return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<int> exportAll({
     bool reset = false,
     bool forceRetry = false,

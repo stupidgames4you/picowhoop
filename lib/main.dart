@@ -133,6 +133,9 @@ Future<void> main() async {
   // native launch screen (blank/icon). Guard each so the UI always boots.
   // iOS: registers the CoreBluetooth-restoration wake handler (no-op on Android).
   if (!kIsWeb) {
+    await _safeInit('NotificationMigration', () async {
+      await NotificationService.instance.migrateNotifications();
+    });
     await _safeInit('IosBleRestore', IosBleRestore.init);
     // iOS: BGProcessingTask Dart handler (openstrap/bg_task channel). No-op on Android.
     await _safeInit('IosBgTask', IosBgTask.init);

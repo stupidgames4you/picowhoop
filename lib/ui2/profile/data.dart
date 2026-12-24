@@ -44,6 +44,22 @@ import 'profile.dart';
 /// failure. Without the second half every outcome rendered as "Done ✓".
 typedef _Note = (String text, bool failed);
 
+/// Share a consistent snapshot and report the share sheet's actual result.
+Future<String> exportDatabaseCopy(BuildContext context) async {
+  final origin = shareOrigin(context);
+  final path = await LocalDb.exportCopy();
+  final result = await Share.shareXFiles([XFile(path)],
+      subject: 'PicoWhoop database', sharePositionOrigin: origin);
+  switch (result.status) {
+    case ShareResultStatus.success:
+      return 'Database shared. It is the complete copy.';
+    case ShareResultStatus.dismissed:
+      return 'Sharing cancelled.';
+    case ShareResultStatus.unavailable:
+      return 'The share result is not available.';
+  }
+}
+
 class DataScreen extends StatefulWidget {
   const DataScreen({super.key});
 
@@ -120,16 +136,8 @@ class _DataScreenState extends State<DataScreen> {
   }
 
   Future<_Note> _exportDb() async {
-    final l = AppLocalizations.of(context);
-    final origin = shareOrigin(context);
-    // VACUUM INTO — a transactionally consistent snapshot, not a file copy.
-    final path = await LocalDb.exportCopy();
-    await Share.shareXFiles([XFile(path)],
-        subject: 'PicoWhoop database', sharePositionOrigin: origin);
-    return (
-      l?.dataDatabaseShared ?? 'Database shared. It is the complete copy.',
-      false
-    );
+    final result = await exportDatabaseCopy(context);
+    return (result, false);
   }
 
   /// The same VACUUM'd snapshot as [_exportDb], sealed with AES-256-GCM under

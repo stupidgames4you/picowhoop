@@ -38,6 +38,7 @@ import 'notification_event.dart';
 import 'notification_prefs.dart';
 import 'notification_service.dart';
 import 'tap_router.dart';
+import 'silent_band.dart';
 
 class NotificationCenter {
   NotificationCenter._();
@@ -75,7 +76,10 @@ class NotificationCenter {
   /// without a device; defaults to the real service.
   @visibleForTesting
   Future<bool> Function(NotificationEvent e, {bool allowPermissionPrompt})
-      presentSink = NotificationService.instance.presentEvent;
+  presentSink = NotificationService.instance.presentEvent;
+
+  @visibleForTesting
+  DateTime Function() clock = DateTime.now;
 
   /// Present to the OS (if allowed). Never throws.
   ///
@@ -97,12 +101,21 @@ class NotificationCenter {
     NotificationEvent e, {
     bool allowPermissionPrompt = true,
   }) async {
+    if (!NotificationService.bandAlertIds.contains(e.osId) ||
+        e.category != NotifCategory.device) {
+      return false;
+    }
     var presented = false;
     try {
       final prefs = await NotificationPrefs.load();
-      final now = DateTime.now();
+      final now = clock();
       final minuteOfDay = now.hour * 60 + now.minute;
-      if (!prefs.shouldFireOs(e, minuteOfDay)) return false;
+      if (!prefs.deviceEnabled ||
+          minuteOfDay < 8 * 60 ||
+          minuteOfDay >= 22 * 60) {
+        return false;
+      }
+      if (await SilentBand.silentAlreadyDue(now)) return false;
       // Enforce the dedupeKey's "fires at most once" contract (issue #136).
       // The OS id only REPLACES a prior post of the same key — it still
       // re-alerts — and derivation re-runs on every BLE sync, so an insight
@@ -120,7 +133,8 @@ class NotificationCenter {
       // (hence the finally), which restores the pre-existing
       // "record only after a real present" semantics.
       await _synchronized(() async {
-        if (!await _fired.claim(e.dedupeKey)) return;
+        final dayKey = bandAlertDayKey(now);
+        if (!await _fired.claim(dayKey)) return;
         var shown = false;
         try {
           shown = await presentSink(
@@ -128,11 +142,14 @@ class NotificationCenter {
             allowPermissionPrompt: allowPermissionPrompt,
           );
         } finally {
-          if (!shown) await _fired.release(e.dedupeKey);
+          if (!shown) await _fired.release(dayKey);
         }
         presented = shown;
+        if (shown) await SilentBand.afterBattery(now);
       });
-    } catch (_) {/* OS present best-effort */}
+    } catch (_) {
+      /* OS present best-effort */
+    }
     return presented;
   }
 
@@ -174,7 +191,9 @@ class NotificationCenter {
     if (shown && prefs != null) {
       try {
         await prefs.setString(prefsKey, dayId);
-      } catch (_) {/* guard is an optimisation; FiredKeyStore is the truth */}
+      } catch (_) {
+        /* guard is an optimisation; FiredKeyStore is the truth */
+      }
     }
     return shown;
   }
@@ -231,16 +250,17 @@ class NotificationCenter {
     List<MedDef>? medDefs,
     Map<String, Map<int, Map<String, Object?>>> medDosesToday = const {},
     bool armedTonight = false,
-  }) =>
-      _synchronized(() => _scheduleStandingReminders(
-            prefs,
-            bedtimeMinOfDay: bedtimeMinOfDay,
-            weeklyFinding: weeklyFinding,
-            checkInDoneToday: checkInDoneToday,
-            medDefs: medDefs,
-            medDosesToday: medDosesToday,
-            armedTonight: armedTonight,
-          ));
+  }) => _synchronized(
+    () => _scheduleStandingReminders(
+      prefs,
+      bedtimeMinOfDay: bedtimeMinOfDay,
+      weeklyFinding: weeklyFinding,
+      checkInDoneToday: checkInDoneToday,
+      medDefs: medDefs,
+      medDosesToday: medDosesToday,
+      armedTonight: armedTonight,
+    ),
+  );
 
   Future<void> _scheduleStandingReminders(
     NotificationPrefs prefs, {
@@ -321,12 +341,23 @@ class NotificationCenter {
     final now = DateTime.now();
     final checkIn = checkInDoneToday == null
         ? null
-        : checkInSlot(prefs, bedtimeMinOfDay,
-            doneToday: checkInDoneToday, nowMin: now.hour * 60 + now.minute);
-    final meds =
-        medPromptSlots(prefs, medDefs ?? const [], medDosesToday, now: now);
-    final nightCheck = alarmNightCheckSlot(prefs,
-        armedTonight: armedTonight, nowMin: now.hour * 60 + now.minute);
+        : checkInSlot(
+            prefs,
+            bedtimeMinOfDay,
+            doneToday: checkInDoneToday,
+            nowMin: now.hour * 60 + now.minute,
+          );
+    final meds = medPromptSlots(
+      prefs,
+      medDefs ?? const [],
+      medDosesToday,
+      now: now,
+    );
+    final nightCheck = alarmNightCheckSlot(
+      prefs,
+      armedTonight: armedTonight,
+      nowMin: now.hour * 60 + now.minute,
+    );
     if (water.isEmpty &&
         !wantWeekly &&
         windDownMin == null &&
@@ -349,8 +380,11 @@ class NotificationCenter {
     // of this one) are real wall-clock time, and this is the one slot whose
     // hour boundary (19:00) a stale `nowMin` could cross mid-call.
     final freshNow = DateTime.now();
-    final freshNightCheck = alarmNightCheckSlot(prefs,
-        armedTonight: armedTonight, nowMin: freshNow.hour * 60 + freshNow.minute);
+    final freshNightCheck = alarmNightCheckSlot(
+      prefs,
+      armedTonight: armedTonight,
+      nowMin: freshNow.hour * 60 + freshNow.minute,
+    );
     if (freshNightCheck != null) {
       await _armAlarmNightCheck(svc, freshNightCheck);
     }
@@ -381,7 +415,10 @@ class NotificationCenter {
   /// reason the check-in and med slots are: "armed for tonight" is a fact
   /// about today specifically, and a repeat would go on warning about a night
   /// that, by the next evening, may well have a real alarm set.
-  Future<void> _armAlarmNightCheck(NotificationService svc, int minuteOfDay) async {
+  Future<void> _armAlarmNightCheck(
+    NotificationService svc,
+    int minuteOfDay,
+  ) async {
     await svc.scheduleOnce(
       id: NotificationService.idAlarmNightCheck,
       category: NotifCategory.reminders,
@@ -405,7 +442,10 @@ class NotificationCenter {
   /// Quiet hours are deliberately NOT applied: this is the user's own entered
   /// time, the same reasoning that exempts the alarm. Someone who takes a pill
   /// at 23:00 typed 23:00.
-  Future<void> _armMedSlots(NotificationService svc, List<MedSlot> slots) async {
+  Future<void> _armMedSlots(
+    NotificationService svc,
+    List<MedSlot> slots,
+  ) async {
     for (var i = 0; i < slots.length; i++) {
       final s = slots[i];
       final at = medSlotInstant(s);
@@ -484,7 +524,8 @@ class NotificationCenter {
       id: NotificationService.idWindDown,
       category: NotifCategory.reminders,
       title: 'Wind down',
-      body: 'Your bedtime is around ${_hhmm(minuteOfDay + windDownBeforeBedMin)}. '
+      body:
+          'Your bedtime is around ${_hhmm(minuteOfDay + windDownBeforeBedMin)}. '
           'Start slowing down.',
       hour: minuteOfDay ~/ 60,
       minute: minuteOfDay % 60,
@@ -521,8 +562,8 @@ class NotificationCenter {
     // Wrap across midnight, staying non-negative (Dart % can go negative for
     // negative operands only when the modulus is... it cannot here — but the
     // +1440 makes the intent explicit and survives sign changes).
-    var t = ((bedtimeMinOfDay.round() - windDownBeforeBedMin) % 1440 + 1440) %
-        1440;
+    var t =
+        ((bedtimeMinOfDay.round() - windDownBeforeBedMin) % 1440 + 1440) % 1440;
     if (prefs.quietEnabled && prefs.quietStartMin > prefs.quietEndMin) {
       final cap = prefs.quietStartMin - _windDownQuietMarginMin;
       if (t > cap) t = cap;
@@ -549,8 +590,7 @@ class NotificationCenter {
   /// — the reason the slot sat unwired for so long was that nothing honest
   /// could fill it. Priority: medical flags first (they are the sanctioned
   /// detections), then a plainly-stated resting-HR drift, then silence.
-  static String? weeklyLookbackFinding(
-      List<Map<String, dynamic>> recentDays) {
+  static String? weeklyLookbackFinding(List<Map<String, dynamic>> recentDays) {
     final days = recentDays
         .where((d) => d['unsettled'] != true)
         .toList(growable: false);
@@ -595,7 +635,9 @@ class NotificationCenter {
   }
 
   Future<void> _armWeeklyLookback(
-      NotificationService svc, String finding) async {
+    NotificationService svc,
+    String finding,
+  ) async {
     await svc.scheduleOnce(
       id: NotificationService.idWeeklyRecap,
       category: NotifCategory.reminders,
@@ -625,8 +667,9 @@ class NotificationCenter {
     if (!prefs.waterEnabled) return const [];
 
     final interval = prefs.waterIntervalMin.clamp(
-        NotificationPrefs.waterIntervalMinAllowed,
-        NotificationPrefs.waterIntervalMaxAllowed);
+      NotificationPrefs.waterIntervalMinAllowed,
+      NotificationPrefs.waterIntervalMaxAllowed,
+    );
 
     // Waking window = outside quiet hours when enabled, else the daytime default.
     // quietEnd is wake-up; quietStart is bedtime. Fall back to 08:00–22:00 if the
@@ -643,9 +686,11 @@ class NotificationCenter {
     }
 
     final slots = <int>[];
-    for (var t = startMin;
-        t < endMin && slots.length < NotificationService.maxWaterSlots;
-        t += interval) {
+    for (
+      var t = startMin;
+      t < endMin && slots.length < NotificationService.maxWaterSlots;
+      t += interval
+    ) {
       slots.add(t);
     }
     return slots;
@@ -758,8 +803,12 @@ class NotificationCenter {
     final out = <MedSlot>[];
     for (var d = 0; d < medHorizonDays; d++) {
       final day = dayLabelOf(DateTime(at.year, at.month, at.day + d));
-      for (final s in slotsForDay(defs, day, d == 0 ? dosesToday : const {},
-          now: at)) {
+      for (final s in slotsForDay(
+        defs,
+        day,
+        d == 0 ? dosesToday : const {},
+        now: at,
+      )) {
         if (s.state != DoseState.upcoming) continue;
         // Two pills at 08:00 are ONE interruption. The list is in time order,
         // so an instant equal to the last kept one is the same moment — and

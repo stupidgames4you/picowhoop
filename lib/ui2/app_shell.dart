@@ -11,6 +11,7 @@
 // a screen can do on its own. Anything that feels like a sixth destination is
 // a `SubTabs` inside the domain that owns it.
 
+import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -20,11 +21,11 @@ import 'theme.dart';
 /// Internal domains retained for old links and background routes. Only the
 /// three daily destinations below are exposed in the main navigation.
 enum ShellDomain {
-  home('Today', LucideIcons.house, C.domHome),
-  health('Trends', LucideIcons.chartNoAxesCombined, C.domHealth),
+  home('Today', LucideIcons.leaf, C.domHome),
+  health('Trends', LucideIcons.trendingUp, C.domHealth),
   nutrition('Nutrition', LucideIcons.utensils, C.domFood),
   workout('Workout', LucideIcons.dumbbell, C.domMove),
-  wellness('Settings', LucideIcons.settings, C.domMind);
+  wellness('Sync', LucideIcons.refreshCw, C.domMind);
 
   const ShellDomain(this.label, this.icon, this.accent);
 
@@ -85,30 +86,44 @@ class _AppShellState extends State<AppShell> {
 
   @override
   Widget build(BuildContext c) {
-    final p = P.of(c);
     return Scaffold(
-      backgroundColor: p.bg,
-      body: SafeArea(
-        bottom: false,
-        child: Column(children: [
-          Expanded(
-            child: IndexedStack(
-              index: _current.index,
-              children: [
-                // An unvisited tab is an empty box, not a built screen — the
-                // old shell built all forty screens' worth of state on launch.
-                for (final d in ShellDomain.values)
-                  if (_built.contains(d))
-                    widget.builder(c, d)
-                  else
-                    const SizedBox.shrink(),
-              ],
+      backgroundColor: Glow.bg,
+      body: Stack(children: [
+        Positioned.fill(
+          child: IndexedStack(index: _current.index, children: [
+            for (final d in ShellDomain.values)
+              if (_built.contains(d))
+                widget.builder(c, d)
+              else
+                const SizedBox.shrink(),
+          ]),
+        ),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: 88,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Glow.bg.withValues(alpha: 0), Glow.bg],
+                ),
+              ),
             ),
           ),
-          if (widget.banner != null) widget.banner!,
-        ]),
-      ),
-      bottomNavigationBar: _TabBar(current: _current, onTap: _select),
+        ),
+        Positioned(
+          left: 45,
+          right: 45,
+          bottom: 24,
+          child: _TabBar(current: _current, onTap: _select),
+        ),
+        if (widget.banner != null)
+          Positioned(left: 0, right: 0, bottom: 100, child: widget.banner!),
+      ]),
     );
   }
 }
@@ -121,33 +136,29 @@ class _TabBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext c) {
-    final p = P.of(c);
     const mainTabs = [
       ShellDomain.home,
       ShellDomain.health,
       ShellDomain.wellness,
     ];
-    return Container(
-      decoration: BoxDecoration(
-        color: p.card,
-        border: Border(top: BorderSide(color: p.line)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: SizedBox(
-          height: 60,
-          child: Row(
-            children: [
-              for (final d in mainTabs)
-                Expanded(
-                  child: _Tab(
-                    domain: d,
-                    on: d == current,
-                    onTap: () => onTap(d),
-                  ),
-                ),
-            ],
+    return ClipRRect(
+      borderRadius: R.rPill,
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        child: Container(
+          height: 64,
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(
+            color: Glow.bar,
+            borderRadius: R.rPill,
+            border: Border.all(color: Glow.line),
           ),
+          child: Row(children: [
+            for (final d in mainTabs)
+              Expanded(
+                child: _Tab(domain: d, on: d == current, onTap: () => onTap(d)),
+              ),
+          ]),
         ),
       ),
     );
@@ -163,37 +174,36 @@ class _Tab extends StatelessWidget {
 
   @override
   Widget build(BuildContext c) {
-    final p = P.of(c);
-    final ink = on ? p.on(domain.accent) : p.ink3;
+    final ink = on ? Glow.lime : Glow.mut;
     return Semantics(
       selected: on,
       child: Pressable(
         onTap: onTap,
         semanticLabel: domain.label,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            AnimatedContainer(
-              duration: motion(c, Motion.base),
-              padding: EdgeInsets.symmetric(
-                  horizontal: on ? S.x3 : 0, vertical: S.x1),
-              decoration: BoxDecoration(
-                color: on ? p.wash(domain.accent) : const Color(0x00000000),
-                borderRadius: R.rPill,
+        child: AnimatedContainer(
+          duration: motion(c, Motion.base),
+          width: double.infinity,
+          decoration: BoxDecoration(
+            color: on ? Glow.veil(.13) : Glow.veil(0),
+            borderRadius: R.rPill,
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(domain.icon, size: 22, color: ink),
+              const SizedBox(height: 2),
+              Flexible(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    domain.label,
+                    maxLines: 1,
+                    style: Glow.type(13, FontWeight.w700, color: ink),
+                  ),
+                ),
               ),
-              child: Icon(domain.icon, size: 20, color: ink),
-            ),
-            const SizedBox(height: 3),
-            Text(
-              domain.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: F.over.copyWith(
-                color: ink,
-                fontWeight: on ? FontWeight.w600 : FontWeight.w500,
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

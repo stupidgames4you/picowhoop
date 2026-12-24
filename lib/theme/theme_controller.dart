@@ -63,11 +63,10 @@ class ThemeController extends ChangeNotifier {
   AppThemeChoice get choice => _choice;
 
   /// The brightness actually being rendered.
-  Brightness get effective => switch (_choice) {
-        AppThemeChoice.light => Brightness.light,
-        AppThemeChoice.dark => Brightness.dark,
-        AppThemeChoice.system => _platform,
-      };
+  ///
+  /// Always dark: the approved look has one appearance. The stored choice is
+  /// kept, not rewritten, so a light version could honour it again.
+  Brightness get effective => Brightness.dark;
 
   bool get isDark => effective == Brightness.dark;
 

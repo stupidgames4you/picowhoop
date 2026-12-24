@@ -306,7 +306,7 @@ class DeviceAlerts {
     if (announce) lowArmed = true;
     if (batteryPct != null && batteryPct >= rearmPct) lowArmed = true;
     final fireLow = batteryPct != null &&
-        charging != true &&
+        _wasCharging != true &&
         batteryPct < _lowPct &&
         lowArmed;
     if (fireLow) lowArmed = false;
@@ -325,16 +325,6 @@ class DeviceAlerts {
       await _io(() => _notes.cancel(NotificationService.idCharging));
     }
     if (announce) {
-      await _io(() => _notes.show(_event(
-            osId: NotificationService.idCharging,
-            // The strap event's own timestamp IS the identity of this charge
-            // session (that is what ChargeAlertPolicy arbitrates on), so a
-            // genuine second plug-in the same day is a genuinely new key while
-            // a re-announcement of the same one is not. Date-prefixed so
-            // FiredKeyStore's retention sweep can reach it.
-            kind: 'band_charging:${chargingTs ?? nowSec}',
-            title: 'Charging',
-          )));
       await _io(() => _store.writeInt(_kLastChargeWall, nowSec));
       if (persistEventTs != null) {
         await _io(() => _store.writeInt(_kLastChargeTs, persistEventTs!));

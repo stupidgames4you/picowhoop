@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'notification_event.dart';
 import 'tap_router.dart';
+import 'silent_band.dart';
 
 class NotificationPrefs {
   /// The day's aggregated health exception (illness, unusual physiology,
@@ -134,9 +135,9 @@ class NotificationPrefs {
   static const int batteryPctDefault = 15;
 
   const NotificationPrefs({
-    this.healthEnabled = true,
-    this.recoveryEnabled = true,
-    this.remindersEnabled = true,
+    this.healthEnabled = false,
+    this.recoveryEnabled = false,
+    this.remindersEnabled = false,
     this.deviceEnabled = true,
     this.quietEnabled = true,
     this.quietStartMin = 22 * 60, // 22:00
@@ -144,15 +145,15 @@ class NotificationPrefs {
     this.criticalOverridesQuiet = true,
     this.waterEnabled = false,
     this.waterIntervalMin = 120, // every 2 hours
-    this.autoDetectEnabled = true,
+    this.autoDetectEnabled = false,
     this.movementEnabled = false,
     this.medsEnabled = false,
     this.checkInEnabled = false,
     this.batteryAlertPct = batteryPctDefault,
-    this.stepGoalEnabled = true,
+    this.stepGoalEnabled = false,
     this.windDownEnabled = false,
-    this.alarmLatchFailedEnabled = true,
-    this.alarmNightCheckEnabled = true,
+    this.alarmLatchFailedEnabled = false,
+    this.alarmNightCheckEnabled = false,
   });
 
   static const _kHealth = 'notif_health';
@@ -184,9 +185,9 @@ class NotificationPrefs {
   static Future<NotificationPrefs> load() async {
     final p = await SharedPreferences.getInstance();
     return NotificationPrefs(
-      healthEnabled: p.getBool(_kHealth) ?? true,
-      recoveryEnabled: p.getBool(_kRecovery) ?? true,
-      remindersEnabled: p.getBool(_kReminders) ?? true,
+      healthEnabled: p.getBool(_kHealth) ?? false,
+      recoveryEnabled: p.getBool(_kRecovery) ?? false,
+      remindersEnabled: p.getBool(_kReminders) ?? false,
       deviceEnabled: p.getBool(_kDevice) ?? true,
       quietEnabled: p.getBool(_kQuietEnabled) ?? true,
       quietStartMin: p.getInt(_kQuietStart) ?? 22 * 60,
@@ -194,17 +195,17 @@ class NotificationPrefs {
       criticalOverridesQuiet: p.getBool(_kCriticalOverride) ?? true,
       waterEnabled: p.getBool(_kWater) ?? false,
       waterIntervalMin: p.getInt(_kWaterInterval) ?? 120,
-      autoDetectEnabled: p.getBool(_kAutoDetect) ?? true,
+      autoDetectEnabled: p.getBool(_kAutoDetect) ?? false,
       movementEnabled: p.getBool(_kMovement) ?? false,
       medsEnabled: p.getBool(_kMeds) ?? false,
       checkInEnabled: p.getBool(_kCheckIn) ?? false,
       batteryAlertPct: ((p.getInt(_kBatteryPct) ?? batteryPctDefault)
               .clamp(batteryPctMin, batteryPctMax))
           .toInt(),
-      stepGoalEnabled: p.getBool(_kStepGoal) ?? true,
+      stepGoalEnabled: p.getBool(_kStepGoal) ?? false,
       windDownEnabled: p.getBool(_kWindDown) ?? false,
-      alarmLatchFailedEnabled: p.getBool(_kAlarmLatchFailed) ?? true,
-      alarmNightCheckEnabled: p.getBool(_kAlarmNightCheck) ?? true,
+      alarmLatchFailedEnabled: p.getBool(_kAlarmLatchFailed) ?? false,
+      alarmNightCheckEnabled: p.getBool(_kAlarmNightCheck) ?? false,
     );
   }
 
@@ -230,6 +231,7 @@ class NotificationPrefs {
     await p.setBool(_kWindDown, windDownEnabled);
     await p.setBool(_kAlarmLatchFailed, alarmLatchFailedEnabled);
     await p.setBool(_kAlarmNightCheck, alarmNightCheckEnabled);
+    if (!deviceEnabled) await SilentBand.cancel();
   }
 
   NotificationPrefs copyWith({

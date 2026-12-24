@@ -110,6 +110,7 @@ import '../sync/manual_sync_outcome.dart';
 import '../sync/manual_sync_request_gate.dart';
 import 'workout_idle.dart';
 import 'package:uuid/uuid.dart';
+import '../notify/silent_band.dart';
 
 /// A native pairing record names an OS-known peripheral, so it can reconnect
 /// on the next launch. On the web, Chrome only gives this page a live device
@@ -2369,6 +2370,9 @@ class AppState extends ChangeNotifier {
       if (recTsHw != null && recTsHw > (_lastRecTs ?? 0)) {
         _lastRecTs = recTsHw;
       }
+      try {
+        await SilentBand.arm(lastRecordAt, paired: paired != null);
+      } catch (_) {}
       notifyListeners();
       _deriveScheduler.markStoredData();
       kickScoringPipeline();
@@ -2465,6 +2469,9 @@ class AppState extends ChangeNotifier {
     // or not, so it's the honest frontier (same one RecordGate/backfill
     // policies already trust).
     _lastRecTs = await LocalDb.getCursorInt('rec_ts_hw') ?? lastSynced?.tsEpoch;
+    try {
+      await SilentBand.arm(lastRecordAt, paired: paired != null);
+    } catch (_) {}
     await LocalDb.refreshComputeFreshness();
     // A browser reopen must show saved history even when the previous tab
     // closed before analysis had completed.  Leave already-derived history
@@ -4559,6 +4566,9 @@ class AppState extends ChangeNotifier {
     await engine.disconnect();
     _releaseForegroundLease();
     await PairedDevice.clear();
+    try {
+      await SilentBand.cancel();
+    } catch (_) {}
     _webBandSelectedThisPage = false;
     // Everything the old band told us about itself. The engine's DeviceState
     // lives as long as the process and the persisted strap name outlives even

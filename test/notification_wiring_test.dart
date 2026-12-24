@@ -33,15 +33,14 @@ Map<String, dynamic> _day({
   bool illness = false,
   bool anomaly = false,
   bool temp = false,
-}) =>
-    {
-      'date': date,
-      'rhr': rhr,
-      'unsettled': unsettled,
-      'illness': illness,
-      'anomaly': anomaly,
-      'temp': temp,
-    };
+}) => {
+  'date': date,
+  'rhr': rhr,
+  'unsettled': unsettled,
+  'illness': illness,
+  'anomaly': anomaly,
+  'temp': temp,
+};
 
 void main() {
   setUp(() {
@@ -51,58 +50,56 @@ void main() {
   group('recovery-ready classification', () {
     test('the real payload is a prompt', () {
       expect(
-          classOf(_ev(NotifCategory.recovery, NotifPriority.normal,
-              kRouteRecovery)),
-          NotifClass.prompt);
+        classOf(
+          _ev(NotifCategory.recovery, NotifPriority.normal, kRouteRecovery),
+        ),
+        NotifClass.prompt,
+      );
     });
 
     test('the channel alone stays closed — route is what opens it', () {
       // A bare /today recovery event is exactly the dead emit this wiring
       // replaces; it must stay null so nothing else rides the channel back.
-      expect(classOf(_ev(NotifCategory.recovery, NotifPriority.normal, '/today')),
-          isNull);
       expect(
-          classOf(_ev(NotifCategory.recovery, NotifPriority.low, kRouteRecovery)),
-          isNull);
+        classOf(_ev(NotifCategory.recovery, NotifPriority.normal, '/today')),
+        isNull,
+      );
+      expect(
+        classOf(_ev(NotifCategory.recovery, NotifPriority.low, kRouteRecovery)),
+        isNull,
+      );
     });
 
-    test("muted by the retained recoveryEnabled switch", () {
-      const off = NotificationPrefs(recoveryEnabled: false);
+    test('recovery-ready is refused even when enabled', () async {
+      SharedPreferences.setMockInitialValues({'notif_recovery': true});
       expect(
-          off.shouldFireOs(
-              _ev(NotifCategory.recovery, NotifPriority.normal,
-                  kRouteRecovery),
-              12 * 60),
-          isFalse);
-      const on = NotificationPrefs();
-      expect(
-          on.shouldFireOs(
-              _ev(NotifCategory.recovery, NotifPriority.normal,
-                  kRouteRecovery),
-              12 * 60),
-          isTrue);
+        await NotificationCenter.instance.emit(
+          _ev(NotifCategory.recovery, NotifPriority.normal, kRouteRecovery),
+        ),
+        isFalse,
+      );
     });
   });
 
   group('step-goal classification', () {
     test('the achievement is a prompt on its own route', () {
       expect(
-          classOf(_ev(NotifCategory.reminders, NotifPriority.normal,
-              kRouteSteps)),
-          NotifClass.prompt);
+        classOf(
+          _ev(NotifCategory.reminders, NotifPriority.normal, kRouteSteps),
+        ),
+        NotifClass.prompt,
+      );
       // Low priority on the same route stays out — same narrowing the workout
       // prompt got after its low-priority walk-through.
       expect(
-          classOf(
-              _ev(NotifCategory.reminders, NotifPriority.low, kRouteSteps)),
-          isNull);
+        classOf(_ev(NotifCategory.reminders, NotifPriority.low, kRouteSteps)),
+        isNull,
+      );
     });
 
-    test('silenced by stepGoalEnabled, and by quiet hours like any prompt',
-        () {
+    test('silenced by stepGoalEnabled, and by quiet hours like any prompt', () {
       const off = NotificationPrefs(stepGoalEnabled: false);
-      final e =
-          _ev(NotifCategory.reminders, NotifPriority.normal, kRouteSteps);
+      final e = _ev(NotifCategory.reminders, NotifPriority.normal, kRouteSteps);
       expect(off.shouldFireOs(e, 12 * 60), isFalse);
       expect(const NotificationPrefs().shouldFireOs(e, 2 * 60), isFalse);
     });
@@ -111,32 +108,40 @@ void main() {
   group('windDownSlot', () {
     test('off switch wins', () {
       expect(
-          NotificationCenter.windDownSlot(
-              const NotificationPrefs(windDownEnabled: false), 23 * 60),
-          isNull);
+        NotificationCenter.windDownSlot(
+          const NotificationPrefs(windDownEnabled: false),
+          23 * 60,
+        ),
+        isNull,
+      );
     });
 
     test('no LEARNED bedtime means silence — never a population fallback', () {
       expect(
-          NotificationCenter.windDownSlot(
-              const NotificationPrefs(windDownEnabled: true), null),
-          isNull);
+        NotificationCenter.windDownSlot(
+          const NotificationPrefs(windDownEnabled: true),
+          null,
+        ),
+        isNull,
+      );
     });
 
-    test('fires 45 minutes before the learned bedtime, when quiet allows',
-        () {
+    test('fires 45 minutes before the learned bedtime, when quiet allows', () {
       // Learned bedtime 23:00 → raw slot 22:15 lands INSIDE the default
       // 22:00–07:00 quiet window, so it caps to half an hour before quiet
       // opens (the check-in's own rule).
       final t = NotificationCenter.windDownSlot(
-          const NotificationPrefs(windDownEnabled: true), 23 * 60 + 0.0);
+        const NotificationPrefs(windDownEnabled: true),
+        23 * 60 + 0.0,
+      );
       expect(t, 21 * 60 + 30);
     });
 
     test('no quiet window means the true pre-bedtime slot', () {
       final t = NotificationCenter.windDownSlot(
-          const NotificationPrefs(windDownEnabled: true, quietEnabled: false),
-          23 * 60 + 0.0);
+        const NotificationPrefs(windDownEnabled: true, quietEnabled: false),
+        23 * 60 + 0.0,
+      );
       expect(t, 22 * 60 + 15);
     });
 
@@ -144,7 +149,9 @@ void main() {
       // Bedtime 00:20 → raw −25 min → wrapped 23:35 → inside quiet → capped
       // like any other late slot rather than disabling the feature.
       final t = NotificationCenter.windDownSlot(
-          const NotificationPrefs(windDownEnabled: true), 20.0);
+        const NotificationPrefs(windDownEnabled: true),
+        20.0,
+      );
       expect(t, 21 * 60 + 30);
     });
   });
@@ -152,40 +159,50 @@ void main() {
   group('alarmNightCheckSlot', () {
     test('off switch wins even with nothing armed for tonight', () {
       expect(
-          NotificationCenter.alarmNightCheckSlot(
-              const NotificationPrefs(alarmNightCheckEnabled: false),
-              armedTonight: false,
-              nowMin: 12 * 60),
-          isNull);
+        NotificationCenter.alarmNightCheckSlot(
+          const NotificationPrefs(alarmNightCheckEnabled: false),
+          armedTonight: false,
+          nowMin: 12 * 60,
+        ),
+        isNull,
+      );
     });
 
-    test('an alarm armed for tonight silences it — the whole point is the gap',
-        () {
-      expect(
+    test(
+      'an alarm armed for tonight silences it — the whole point is the gap',
+      () {
+        expect(
           NotificationCenter.alarmNightCheckSlot(
-              const NotificationPrefs(alarmNightCheckEnabled: true),
-              armedTonight: true,
-              nowMin: 12 * 60),
-          isNull);
-    });
+            const NotificationPrefs(alarmNightCheckEnabled: true),
+            armedTonight: true,
+            nowMin: 12 * 60,
+          ),
+          isNull,
+        );
+      },
+    );
 
     test('nothing armed for tonight, before 19:00 → the 19:00 slot', () {
       expect(
-          NotificationCenter.alarmNightCheckSlot(
-              const NotificationPrefs(alarmNightCheckEnabled: true),
-              armedTonight: false,
-              nowMin: 12 * 60),
-          NotificationCenter.alarmNightCheckHour * 60);
+        NotificationCenter.alarmNightCheckSlot(
+          const NotificationPrefs(alarmNightCheckEnabled: true),
+          armedTonight: false,
+          nowMin: 12 * 60,
+        ),
+        NotificationCenter.alarmNightCheckHour * 60,
+      );
     });
 
     test('after 19:00 today, nothing is armed — a one-shot would land a day '
         'late', () {
       expect(
-          NotificationCenter.alarmNightCheckSlot(
-              const NotificationPrefs(alarmNightCheckEnabled: true),
-              armedTonight: false,
-              nowMin: 20 * 60),
-          isNull);
+        NotificationCenter.alarmNightCheckSlot(
+          const NotificationPrefs(alarmNightCheckEnabled: true),
+          armedTonight: false,
+          nowMin: 20 * 60,
+        ),
+        isNull,
+      );
     });
   });
 
@@ -223,16 +240,22 @@ void main() {
 
     test('a ≥3 bpm RHR drift is stated plainly, both directions', () {
       final up = NotificationCenter.weeklyLookbackFinding([
-        _day(date: '1', rhr: 50), _day(date: '2', rhr: 51),
-        _day(date: '3', rhr: 52), _day(date: '4', rhr: 53),
-        _day(date: '5', rhr: 56), _day(date: '6', rhr: 57),
+        _day(date: '1', rhr: 50),
+        _day(date: '2', rhr: 51),
+        _day(date: '3', rhr: 52),
+        _day(date: '4', rhr: 53),
+        _day(date: '5', rhr: 56),
+        _day(date: '6', rhr: 57),
         _day(date: '7', rhr: 58),
       ]);
       expect(up, contains('higher'));
       final down = NotificationCenter.weeklyLookbackFinding([
-        _day(date: '1', rhr: 58), _day(date: '2', rhr: 57),
-        _day(date: '3', rhr: 56), _day(date: '4', rhr: 53),
-        _day(date: '5', rhr: 50), _day(date: '6', rhr: 49),
+        _day(date: '1', rhr: 58),
+        _day(date: '2', rhr: 57),
+        _day(date: '3', rhr: 56),
+        _day(date: '4', rhr: 53),
+        _day(date: '5', rhr: 50),
+        _day(date: '6', rhr: 49),
         _day(date: '7', rhr: 48),
       ]);
       expect(down, contains('lower'));

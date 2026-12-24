@@ -129,20 +129,20 @@ class P {
 
   static P of(BuildContext c) => P(Theme.of(c).brightness == Brightness.dark);
 
-  Color get bg => dark ? const Color(0xFF0B1017) : C.n50;
-  Color get card => dark ? const Color(0xFF151C26) : C.white;
-  Color get card2 => dark ? const Color(0xFF1D2632) : C.n100;
-  Color get line => dark ? const Color(0xFF232D3B) : C.n200;
-  Color get track => dark ? const Color(0xFF232D3B) : C.n200;
+  Color get bg => dark ? const Color(0xFF111412) : C.n50;
+  Color get card => dark ? const Color(0xFF1D231F) : C.white;
+  Color get card2 => dark ? const Color(0xFF262D29) : C.n100;
+  Color get line => dark ? const Color(0xFF2B322E) : C.n200;
+  Color get track => dark ? const Color(0xFF2B322E) : C.n200;
 
-  Color get ink => dark ? const Color(0xFFF1F5F9) : C.n900;
-  Color get ink2 => dark ? const Color(0xFF94A3B8) : C.n600;
+  Color get ink => dark ? const Color(0xFFF3F7EF) : C.n900;
+  Color get ink2 => dark ? const Color(0xFFA5B2A9) : C.n600;
 
   /// The muted caption ink. Hand-solved to clear 4.5:1 on [card2], the darkest
   /// (light theme) / lightest (dark theme) surface it can sit on — so it is
   /// legible on every surface, not just the one it was eyeballed against.
   /// The values it replaces measured 4.34:1 and 3.21:1 respectively.
-  Color get ink3 => dark ? const Color(0xFF7F8DA0) : const Color(0xFF627188);
+  Color get ink3 => dark ? const Color(0xFF8D9A91) : const Color(0xFF627188);
 
   /// The ink that goes on top of a [fill]. White by construction — [fill]
   /// darkens the accent until white clears AA on it.
@@ -463,4 +463,102 @@ ThemeData buildTheme(Brightness b) {
         e.key: _Gated(e.value),
     }),
   );
+}
+
+/// ── GLOW ── the front three tabs: one gradient per metric ──────────────────
+///
+/// Dark only. White text goes on [start]…[end]; [hi] is the chart mark on it.
+/// `test/pico_today_test.dart` holds both to the AA floor.
+class Glow {
+  final Color start, end, hi;
+  const Glow(this.start, this.end, this.hi);
+
+  static const recovery =
+      Glow(Color(0xFF117A5B), Color(0xFF083A2C), Color(0xFFB7E35F));
+  static const sleep =
+      Glow(Color(0xFF3049A8), Color(0xFF151B49), Color(0xFF93A9F5));
+  static const strain =
+      Glow(Color(0xFFB23F16), Color(0xFF551808), Color(0xFFFFD0B0));
+  static const hrv =
+      Glow(Color(0xFF0B687F), Color(0xFF07303C), Color(0xFF9BE3EA));
+  static const heart =
+      Glow(Color(0xFFAC2945), Color(0xFF4E0C1E), Color(0xFFFFC2CC));
+  static const skinTemp =
+      Glow(Color(0xFF8C4C0D), Color(0xFF432005), Color(0xFFFFD48A));
+
+  static const all = [recovery, sleep, strain, hrv, heart, skinTemp];
+
+  static const bg = Color(0xFF111412);
+  static const card = Color(0xFF1D231F);
+  static const line = Color(0xFF2B322E);
+  static const ink = Color(0xFFF3F7EF);
+  static const mut = Color(0xFFA5B2A9);
+  static const lime = Color(0xFFB7E35F);
+  static const onLime = Color(0xFF0B2A20);
+  static const brand = Color(0xFF0E6B50);
+  static const switchOn = Color(0xFF1B9A72);
+  static const switchOff = Color(0xFF4A544E);
+  static const bar = Color(0xDB1E2421);
+
+  // Sleep lanes, lightest awake to deepest.
+  static const awake = Color(0xFFFFFFFF);
+  static const rem = Color(0xFFC9D5FF);
+  static const light = Color(0xFF93A9F5);
+  static const deep = Color(0xFF6E88EE);
+
+  /// White at [a], for tracks, quiet bars and hairlines on a gradient.
+  static Color veil(double a) => C.white.withValues(alpha: a);
+  static Color shade(double a) =>
+      const Color(0xFF000000).withValues(alpha: a);
+
+  static const rCard = BorderRadius.all(Radius.circular(28));
+  static const rHero = BorderRadius.vertical(bottom: Radius.circular(36));
+
+  /// The leaf-cut button.
+  static const rLeaf = BorderRadius.only(
+    topLeft: Radius.circular(28),
+    topRight: Radius.circular(12),
+    bottomRight: Radius.circular(28),
+    bottomLeft: Radius.circular(12),
+  );
+
+  /// `radial-gradient(130% 120% at 0% 0%)`.
+  Gradient get gradient => RadialGradient(
+        center: Alignment.topLeft,
+        radius: 1,
+        colors: [start, end],
+        transform: const _Ellipse(1.3, 1.2),
+      );
+
+  /// Manrope at [size]. The seven-step ramp in [F] is too small for these
+  /// screens, whose whole idea is one very large number.
+  static TextStyle type(double size, FontWeight w,
+          {double height = 1.4, double spacing = 0, Color color = C.white}) =>
+      TextStyle(
+        fontFamily: 'Manrope',
+        fontSize: size,
+        fontWeight: w,
+        height: height,
+        letterSpacing: spacing,
+        color: color,
+        fontFeatures: const [FontFeature.tabularFigures()],
+      );
+}
+
+/// A radial gradient's radius is measured on the short side; this stretches the
+/// unit circle to [rx] × width and [ry] × height, as CSS does.
+class _Ellipse extends GradientTransform {
+  final double rx, ry;
+  const _Ellipse(this.rx, this.ry);
+
+  @override
+  Matrix4 transform(Rect b, {TextDirection? textDirection}) {
+    final s = b.shortestSide == 0 ? 1.0 : b.shortestSide;
+    final sx = b.width * rx / s, sy = b.height * ry / s;
+    return Matrix4.identity()
+      ..setEntry(0, 0, sx)
+      ..setEntry(1, 1, sy)
+      ..setEntry(0, 3, b.left * (1 - sx))
+      ..setEntry(1, 3, b.top * (1 - sy));
+  }
 }

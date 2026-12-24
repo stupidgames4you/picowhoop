@@ -135,7 +135,7 @@ void main() {
     }
   }
 
-  testWidgets('the tab bar shows Today, Trends and Settings, and no more',
+  testWidgets('the tab bar shows Today, Trends and Sync, and no more',
       (tester) async {
     await tester.pumpWidget(MaterialApp(
       theme: buildTheme(Brightness.light),

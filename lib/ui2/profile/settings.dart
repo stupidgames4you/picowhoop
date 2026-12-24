@@ -31,7 +31,6 @@ import '../../state/app_state.dart';
 import '../../state/prefs.dart';
 import '../../state/units_controller.dart';
 import '../../telemetry/health_uploader.dart';
-import '../../theme/theme_controller.dart';
 import '../ui2.dart';
 import 'alarm.dart';
 import 'band_notifications.dart';
@@ -67,7 +66,6 @@ class MoreSettings extends StatefulWidget {
 
 class _MoreSettingsState extends State<MoreSettings> {
   bool _dev = Prefs.getBool(Prefs.devMode, false);
-  TodayShellStyle _todayShell = TodayShellPrefs.resolve();
 
   /// Whether a food barcode may be looked up online. Not on AppState: it is a
   /// screen-local preference like the map basemap's, read straight off Prefs.
@@ -153,7 +151,6 @@ class _MoreSettingsState extends State<MoreSettings> {
   Widget build(BuildContext c) {
     final app = c.watch<AppState>();
     final units = c.watch<UnitsController>();
-    final theme = c.watch<ThemeController>();
     return MoreSettingsView(
       version: _version,
       devMode: _dev,
@@ -161,7 +158,6 @@ class _MoreSettingsState extends State<MoreSettings> {
       onToggleDev: () => _setDev(false),
       onGallery: () => goto(c, const GalleryScreen()),
       units: units.system.label,
-      appearance: theme.choice.label,
       cycleTracking: app.cycleTrackingEnabled,
       appIcon: _icon,
       onPickIcon: _pickIcon,
@@ -190,16 +186,6 @@ class _MoreSettingsState extends State<MoreSettings> {
       onCycleUnits: () => units.setSystem(
         units.isImperial ? UnitSystem.metric : UnitSystem.imperial,
       ),
-      onCycleAppearance: () => theme.setChoice(
-        AppThemeChoice.values[(theme.choice.index + 1) %
-            AppThemeChoice.values.length],
-      ),
-      todayShell: _todayShell.name,
-      onCycleTodayShell: () {
-        final next = TodayShellPrefs.nextAfter(_todayShell);
-        setState(() => _todayShell = next);
-        TodayShellPrefs.set(next);
-      },
       onToggleCycleTracking: () =>
           app.setCycleTrackingEnabled(!app.cycleTrackingEnabled),
       onTogglePhoneSteps: () => app.phoneStepsEnabled
@@ -751,7 +737,7 @@ class MoreSettingsView extends StatelessWidget {
                       value: units,
                       onTap: onCycleUnits,
                     ),
-                    SetRow(
+                    if (onCycleAppearance != null) SetRow(
                       LucideIcons.sun,
                       C.yellow,
                       l?.settingsAppearanceRowTitle ?? 'Appearance',

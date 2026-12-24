@@ -34,7 +34,8 @@ import 'package:openstrap_edge/ui2/screens/log_workout.dart'
     show WorkoutSuggestionScreen;
 import 'package:openstrap_edge/ui2/screens/nutrition_screen.dart';
 import 'package:openstrap_edge/ui2/profile/devices.dart';
-import 'package:openstrap_edge/ui2/profile/profile.dart';
+import 'package:openstrap_edge/ui2/pico/pico_settings.dart';
+import 'package:openstrap_edge/ui2/profile/profile.dart' show formatBytes;
 import 'package:openstrap_edge/ui2/ui2.dart';
 
 /// A viewport tall enough that nothing under test is below the fold. The
@@ -157,8 +158,10 @@ void main() {
       // `resolveTapRoute` does not carry yet — the destinations exist here so
       // they stop landing on Home the moment it does.
       expect(domainForRoute('/profile'), ShellDomain.home);
-      expect(screenForRoute('/profile'), isA<ProfileHome>(),
-          reason: 'the battery notification promises the band, not Home');
+      expect(screenForRoute(kRouteAlarm), isA<PicoSettings>());
+      expect(screenForRoute('/notifications'), isA<PicoSettings>());
+      expect(screenForRoute('/profile'), isA<PicoSettings>(),
+          reason: 'the battery notification opens settings');
       // A week of sleep, strain and recovery is Health. There is no recap
       // screen; landing on Home was not even close.
       expect(domainForRoute('/recap'), ShellDomain.health);

@@ -16,6 +16,8 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:openstrap_edge/app.dart';
+import 'package:openstrap_edge/notify/tap_router.dart';
 import 'package:openstrap_edge/data/db.dart';
 import 'package:openstrap_edge/data/med_store.dart';
 import 'package:openstrap_edge/state/app_state.dart';
@@ -50,7 +52,9 @@ void main() {
         MedDef(
           key: 'vitamin_d',
           label: 'Vitamin D',
-          schedule: [MedSchedule(8 * 60, [tomorrow])],
+          schedule: [
+            MedSchedule(8 * 60, [tomorrow]),
+          ],
         ),
       );
     });
@@ -60,7 +64,6 @@ void main() {
 
     // The deep link the dose reminder uses, which is what makes an invisible
     // tracker reachable from the lock screen.
-    WellnessScreen.tabRequest.value = WellnessScreen.medsTab;
     addTearDown(() => WellnessScreen.tabRequest.value = -1);
 
     await t.pumpWidget(
@@ -71,7 +74,7 @@ void main() {
           child: Builder(
             builder: (c) => Scaffold(
               backgroundColor: P.of(c).bg,
-              body: const WellnessScreen(),
+              body: screenForRoute(kRouteMeds)!,
             ),
           ),
         ),
@@ -90,8 +93,11 @@ void main() {
       await t.pump(const Duration(milliseconds: 32));
     }
 
-    expect(find.byType(CircularProgressIndicator), findsNothing,
-        reason: 'the tab never loaded, so nothing after this is a test');
+    expect(
+      find.byType(CircularProgressIndicator),
+      findsNothing,
+      reason: 'the tab never loaded, so nothing after this is a test',
+    );
     // Not "Nothing scheduled" — something IS scheduled, just not today.
     expect(find.text('Nothing due today'), findsOneWidget);
     expect(find.text('Nothing scheduled'), findsNothing);

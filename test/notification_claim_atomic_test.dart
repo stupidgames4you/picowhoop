@@ -24,20 +24,23 @@ import 'package:openstrap_edge/data/db.dart';
 import 'package:openstrap_edge/notify/fired_keys.dart';
 import 'package:openstrap_edge/notify/notification_center.dart';
 import 'package:openstrap_edge/notify/notification_event.dart';
+import 'package:openstrap_edge/notify/notification_service.dart';
 
 NotificationEvent _ev(String dedupeKey) => NotificationEvent(
-      dedupeKey: dedupeKey,
-      category: NotifCategory.health,
-      title: 't',
-      body: 'b',
-      date: dedupeKey.split(':').first,
-      // critical so quiet hours can never mask a failure to dedupe.
-      priority: NotifPriority.critical,
-    );
+  dedupeKey: dedupeKey,
+  category: NotifCategory.device,
+  osId: NotificationService.idLowBattery,
+  title: 't',
+  body: 'b',
+  date: dedupeKey.split(':').first,
+  // critical so quiet hours can never mask a failure to dedupe.
+  priority: NotifPriority.critical,
+);
 
 /// A local YYYY-MM-DD offset from today — same convention the store's retention
 /// cutoff uses (day labels are LOCAL everywhere; see data/day_label.dart).
-String _dayOffset(int days) => dayLabelOf(DateTime.now().add(Duration(days: days)));
+String _dayOffset(int days) =>
+    dayLabelOf(DateTime.now().add(Duration(days: days)));
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -60,22 +63,27 @@ void main() {
   tearDownAll(() async => LocalDb.close());
 
   group('atomic claim', () {
-    test('exactly one of two concurrent claimants for the same key wins',
-        () async {
-      const store = FiredKeyStore();
-      const key = '2026-07-25:readiness';
+    test(
+      'exactly one of two concurrent claimants for the same key wins',
+      () async {
+        const store = FiredKeyStore();
+        const key = '2026-07-25:readiness';
 
-      // No in-isolate lock here — this is the cross-isolate shape.
-      final results = await Future.wait([
-        store.claim(key),
-        store.claim(key),
-        store.claim(key),
-      ]);
+        // No in-isolate lock here — this is the cross-isolate shape.
+        final results = await Future.wait([
+          store.claim(key),
+          store.claim(key),
+          store.claim(key),
+        ]);
 
-      expect(results.where((won) => won).length, 1,
-          reason: 'a second claimant presenting is the duplicate alert');
-      expect(await store.hasFired(key), isTrue);
-    });
+        expect(
+          results.where((won) => won).length,
+          1,
+          reason: 'a second claimant presenting is the duplicate alert',
+        );
+        expect(await store.hasFired(key), isTrue);
+      },
+    );
 
     test('a claim released (present failed) is claimable again', () async {
       const store = FiredKeyStore();
@@ -123,13 +131,15 @@ void main() {
       expect(await store.hasFired(key), isTrue);
     });
 
-    test('the claim survives a store instance being thrown away (restart)',
-        () async {
-      const key = '2026-07-25:sync_stale';
-      expect(await const FiredKeyStore().claim(key), isTrue);
-      await LocalDb.close(); // simulate a process teardown between passes
-      expect(await const FiredKeyStore().claim(key), isFalse);
-    });
+    test(
+      'the claim survives a store instance being thrown away (restart)',
+      () async {
+        const key = '2026-07-25:sync_stale';
+        expect(await const FiredKeyStore().claim(key), isTrue);
+        await LocalDb.close(); // simulate a process teardown between passes
+        expect(await const FiredKeyStore().claim(key), isFalse);
+      },
+    );
   });
 
   group('emit integration', () {
@@ -137,6 +147,13 @@ void main() {
 
     setUp(() {
       center = NotificationCenter.instance;
+      final now = DateTime.now();
+      center.clock = () => DateTime(now.year, now.month, now.day, 12);
+    });
+
+    tearDown(() {
+      center.clock = DateTime.now;
+      center.presentSink = NotificationService.instance.presentEvent;
     });
 
     test('a denied present leaves the key free to fire later', () async {
@@ -177,26 +194,34 @@ void main() {
   });
 
   group('legacy migration', () {
-    test('keys that already fired under the old shared list do not re-fire',
-        () async {
-      // Pre-#145 on-disk shape: one shared list of fired keys.
-      const already = '2026-07-25:low_read';
-      SharedPreferences.setMockInitialValues({
-        FiredKeyStore.legacyListKey: <String>[already, '2026-07-25:step_goal'],
-      });
+    test(
+      'keys that already fired under the old shared list do not re-fire',
+      () async {
+        // Pre-#145 on-disk shape: one shared list of fired keys.
+        const already = '2026-07-25:low_read';
+        SharedPreferences.setMockInitialValues({
+          FiredKeyStore.legacyListKey: <String>[
+            already,
+            '2026-07-25:step_goal',
+          ],
+        });
 
-      const store = FiredKeyStore();
-      expect(await store.claim(already), isFalse,
-          reason: 'upgrading must not re-alert the day\'s already-fired keys');
-      expect(await store.claim('2026-07-25:step_goal'), isFalse);
-      // A key that never fired is still free.
-      expect(await store.claim('2026-07-25:recovery_ready'), isTrue);
+        const store = FiredKeyStore();
+        expect(
+          await store.claim(already),
+          isFalse,
+          reason: 'upgrading must not re-alert the day\'s already-fired keys',
+        );
+        expect(await store.claim('2026-07-25:step_goal'), isFalse);
+        // A key that never fired is still free.
+        expect(await store.claim('2026-07-25:recovery_ready'), isTrue);
 
-      // The legacy list is consumed, not left behind as a dead pref.
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.reload();
-      expect(prefs.getStringList(FiredKeyStore.legacyListKey), isNull);
-    });
+        // The legacy list is consumed, not left behind as a dead pref.
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.reload();
+        expect(prefs.getStringList(FiredKeyStore.legacyListKey), isNull);
+      },
+    );
 
     test('migration is idempotent across repeated claims', () async {
       SharedPreferences.setMockInitialValues({
@@ -210,19 +235,22 @@ void main() {
   });
 
   group('retention', () {
-    test('dated claims older than the window are pruned; recent ones survive',
-        () async {
-      const store = FiredKeyStore();
-      final stale = '${_dayOffset(-(FiredKeyStore.retentionDays + 5))}:low_read';
-      final fresh = '${_dayOffset(-1)}:low_read';
-      await LocalDb.seedNotifFired([stale, fresh]);
+    test(
+      'dated claims older than the window are pruned; recent ones survive',
+      () async {
+        const store = FiredKeyStore();
+        final stale =
+            '${_dayOffset(-(FiredKeyStore.retentionDays + 5))}:low_read';
+        final fresh = '${_dayOffset(-1)}:low_read';
+        await LocalDb.seedNotifFired([stale, fresh]);
 
-      // Any successful claim triggers a prune pass.
-      expect(await store.claim('${_dayOffset(0)}:trigger'), isTrue);
+        // Any successful claim triggers a prune pass.
+        expect(await store.claim('${_dayOffset(0)}:trigger'), isTrue);
 
-      expect(await LocalDb.notifFiredExists(stale), isFalse);
-      expect(await LocalDb.notifFiredExists(fresh), isTrue);
-    });
+        expect(await LocalDb.notifFiredExists(stale), isFalse);
+        expect(await LocalDb.notifFiredExists(fresh), isTrue);
+      },
+    );
 
     test('undated claims (alarm_fired:<epoch>) are never pruned', () async {
       const store = FiredKeyStore();

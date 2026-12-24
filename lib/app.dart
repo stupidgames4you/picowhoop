@@ -24,13 +24,13 @@ import 'ui2/onboarding/profile_setup.dart';
 import 'ui2/pairing/device_picker.dart';
 import 'ui2/onboarding/splash.dart';
 import 'ui2/onboarding/welcome.dart';
-import 'ui2/profile/alarm.dart';
-import 'ui2/profile/profile.dart';
+import 'ui2/pico/pico_settings.dart';
+import 'ui2/pico/pico_today.dart';
+import 'ui2/pico/pico_trends.dart';
+import 'ui2/pico/pico_sync.dart';
 import 'ui2/screens/ai_briefing.dart';
 import 'ui2/screens/calm_breathing.dart';
 import 'ui2/screens/what_changed.dart';
-import 'ui2/screens/health_screen.dart';
-import 'ui2/screens/home_screen.dart';
 import 'ui2/screens/journal_compose.dart';
 import 'ui2/screens/log_workout.dart';
 import 'ui2/screens/nutrition_screen.dart';
@@ -434,7 +434,7 @@ Widget? screenForRoute(String route) => switch (routePath(route)) {
       // a second copy of a shell tab over the shell. `_consume` asks Wellness
       // for the tab instead (`WellnessScreen.tabRequest`) — the deep link is
       // wired, the answer here stays null.
-      kRouteMeds => null,
+      kRouteMeds => const _MedsScreen(),
       // A CONSTRUCTOR ARGUMENT is right here and wrong for `/meds` above: this
       // screen is PUSHED by `_consume`, so every tap builds a fresh one and the
       // id reaches it. Wellness is a shell tab kept alive in the IndexedStack,
@@ -442,10 +442,13 @@ Widget? screenForRoute(String route) => switch (routePath(route)) {
       kRouteWorkoutSuggestion =>
         WorkoutSuggestionScreen(focusId: routeId(route)),
       // Battery, band and sources all live behind this one.
-      kRouteProfile => const ProfileHome(),
+      kRouteProfile => const PicoSettings(),
       // The alarm safety notifications land where either can actually be
       // fixed — the schedule itself.
-      kRouteAlarm => const AlarmScreen(),
+      kRouteAlarm => const PicoSettings(),
+      '/notifications' => const PicoSettings(),
+      '/settings/notifications' => const PicoSettings(),
+      '/settings/alarm' => const PicoSettings(),
       // The weekly recap used to land on the Health tab and push nothing,
       // because there was no recap screen to push. There is now: the sweep's
       // findings, which the app has been computing every night and delivering
@@ -453,6 +456,25 @@ Widget? screenForRoute(String route) => switch (routePath(route)) {
       kRouteRecap => const WhatChangedScreen(),
       _ => null,
     };
+
+class _MedsScreen extends StatefulWidget {
+  const _MedsScreen();
+  @override
+  State<_MedsScreen> createState() => _MedsScreenState();
+}
+
+class _MedsScreenState extends State<_MedsScreen> {
+  @override
+  void initState() {
+    super.initState();
+    WellnessScreen.tabRequest.value = WellnessScreen.medsTab;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      WellnessScreen.tabRequest.value = -1;
+    });
+  }
+  @override
+  Widget build(BuildContext context) => const Scaffold(body: SafeArea(child: WellnessScreen()));
+}
 
 class _Shell extends StatefulWidget {
   const _Shell();
@@ -481,6 +503,7 @@ class _ShellState extends State<_Shell> {
     // A tapped notification asks for a tab via AppState.navRequest. Jump there,
     // then clear the request so it isn't replayed on rebuild.
     _app = context.read<AppState>();
+    PicoSettings.syncRequest.addListener(_openPicoSync);
     _app!.navRequest.addListener(_consumeSoon);
     _app!.screenRequest.addListener(_consumeSoon);
     // Cold launch from a tapped notification: the route may already be set
@@ -530,11 +553,6 @@ class _ShellState extends State<_Shell> {
       // express. Asked for AFTER `_go` (which may re-key the shell and build a
       // fresh Wellness) and cleared a frame later, so whichever state ends up
       // on screen has seen it — see `WellnessScreen.tabRequest`.
-      if (routePath(s) == kRouteMeds) {
-        WellnessScreen.tabRequest.value = WellnessScreen.medsTab;
-        WidgetsBinding.instance.addPostFrameCallback(
-            (_) => WellnessScreen.tabRequest.value = -1);
-      }
       final screen = screenForRoute(s);
       if (screen != null) {
         Navigator.of(context)
@@ -544,6 +562,8 @@ class _ShellState extends State<_Shell> {
     }
     if (tab >= 0) _go(domainForTab(tab));
   }
+
+  void _openPicoSync() => _go(ShellDomain.wellness);
 
   void _go(ShellDomain d) {
     if (d == _domain) return;
@@ -556,6 +576,7 @@ class _ShellState extends State<_Shell> {
 
   @override
   void dispose() {
+    PicoSettings.syncRequest.removeListener(_openPicoSync);
     _app?.navRequest.removeListener(_consumeSoon);
     _app?.screenRequest.removeListener(_consumeSoon);
     super.dispose();
@@ -575,15 +596,15 @@ class _ShellState extends State<_Shell> {
         Prefs.setInt(Prefs.shellTab, d.index);
       },
       builder: (c, d) => switch (d) {
-        ShellDomain.home => const HomeScreen(),
-        ShellDomain.health => const HealthScreen(),
-        ShellDomain.nutrition => const NutritionScreen(),
-        ShellDomain.workout => const WorkoutScreen(),
+        ShellDomain.home => PicoToday(onOpenSync: () => _go(ShellDomain.wellness)),
+        ShellDomain.health => const PicoTrends(),
+        ShellDomain.nutrition => const SafeArea(bottom: false, child: NutritionScreen()),
+        ShellDomain.workout => const SafeArea(bottom: false, child: WorkoutScreen()),
         // Settings is intentionally the third and final front-door tab. The
         // old Wellness tools remain available from their specific links, but
         // personal calibration, strap controls and app preferences belong
         // together here.
-        ShellDomain.wellness => const ProfileHome(),
+        ShellDomain.wellness => const PicoSync(),
       },
     );
   }

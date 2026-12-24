@@ -32,7 +32,8 @@ import 'package:timezone/data/latest_all.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
 
 import 'notification_event.dart';
-import 'notification_ids.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
 
 /// The next wall-clock instant at [hour]:[minute] — optionally the next
 /// [weekday] — strictly after [now], in [now]'s own timezone.
@@ -120,6 +121,8 @@ class NotificationService {
   // ── Fixed ids: device alerts + scheduled reminders (disjoint low band) ───────
   static const int idLowBattery = 1001;
   static const int idCharging = 1002;
+  static const int idBandSilent = 1003;
+  static const Set<int> bandAlertIds = {idLowBattery, idBandSilent};
   static const int idWindDown = 2002; // scheduled daily ("time to sleep")
   static const int idWeeklyRecap = 2003; // scheduled weekly
   static const int idJournalLog = 2004; // scheduled daily ("log your day")
@@ -191,15 +194,7 @@ class NotificationService {
   /// The AI journal prompt ([idJournalLog]) is none of those and is still
   /// refused. Its caller keeps CANCELLING, which is how an upgrade cleans out
   /// whatever an older build left standing.
-  static const Set<int> schedulableIds = {
-    idWeeklyRecap,
-    idEveningBrief,
-    idMorningBrief,
-    idWindDown,
-    idStillness,
-    idCheckIn,
-    idAlarmNightCheck,
-  };
+  static const Set<int> schedulableIds = {idBandSilent};
 
   /// Whether [id] is one of the hydration slots. A band rather than a set
   /// member, which is the only reason [maySchedule] exists as a function.
@@ -215,7 +210,7 @@ class NotificationService {
   /// [NotificationCenter.scheduleAiReminders] filters its plan through it
   /// rather than arming a slot and having it refused one line later.
   static bool maySchedule(int id) =>
-      schedulableIds.contains(id) || isWaterSlot(id) || isMedSlot(id);
+      schedulableIds.contains(id);
 
   AndroidNotificationChannel _channelFor(NotifCategory c) => switch (c) {
         NotifCategory.health => _healthChannel,
@@ -431,6 +426,8 @@ class NotificationService {
     bool allowPermissionPrompt = true,
   }) async {
     try {
+      if (!bandAlertIds.contains(e.osId) || e.category != NotifCategory.device) return false;
+      if (!await migrateNotifications()) return false;
       if (!await ensurePermission(allowPrompt: allowPermissionPrompt)) {
         return false;
       }
@@ -440,7 +437,7 @@ class NotificationService {
       // e.osId overrides only for a caller that also cancels by id (see
       // NotificationEvent.osId).
       await _plugin.show(
-        e.osId ?? await NotificationIds.instance.idFor(e),
+        e.osId!,
         e.title,
         e.body.isEmpty ? null : e.body,
         _details(e.category),
@@ -489,35 +486,7 @@ class NotificationService {
     String? route,
     bool skipToday = false,
   }) async {
-    try {
-      if (!_maySchedule(id)) return;
-      if (!await ensurePermission(allowPrompt: false)) return;
-      await ensureTimezone();
-      var when = _nextInstanceOf(hour, minute);
-      // skipToday: tonight's instance is already handled (e.g. the journal was
-      // logged before the prompt time) — start the daily repeat tomorrow.
-      if (skipToday) {
-        final now = tz.TZDateTime.now(tz.local);
-        if (when.year == now.year &&
-            when.month == now.month &&
-            when.day == now.day) {
-          // Calendar day, not +24h — see nextInstanceOf's DST note.
-          when = nextCalendarDay(when);
-        }
-      }
-      await _plugin.zonedSchedule(
-        id,
-        title,
-        body,
-        when,
-        _details(category),
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation:
-            UILocalNotificationDateInterpretation.absoluteTime,
-        matchDateTimeComponents: DateTimeComponents.time,
-        payload: route,
-      );
-    } catch (_) {}
+    // Only the one-shot band alert may be scheduled.
   }
 
   Future<void> scheduleWeekly({
@@ -530,34 +499,10 @@ class NotificationService {
     required int minute,
     String? route,
   }) async {
-    try {
-      if (!_maySchedule(id)) return;
-      if (!await ensurePermission(allowPrompt: false)) return;
-      await ensureTimezone();
-      await _plugin.zonedSchedule(
-        id,
-        title,
-        body,
-        _nextInstanceOf(hour, minute, weekday: weekday),
-        _details(category),
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation:
-            UILocalNotificationDateInterpretation.absoluteTime,
-        matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
-        payload: route,
-      );
-    } catch (_) {}
+    // Only the one-shot band alert may be scheduled.
   }
 
-  /// One-shot absolute-time schedule (unlike [scheduleDaily]/[scheduleWeekly],
-  /// no `matchDateTimeComponents` — this fires exactly once at [at] and is not
-  /// re-armed by the plugin). Calling again with the same [id] before it fires
-  /// replaces the pending instance (same "cancel, then reschedule" convention
-  /// [scheduleStandingReminders] already uses for the recurring reminders).
-  /// This is how the weekly lookback is armed — once, for a week that actually
-  /// found something. (It also still carries the "time to move" nudge's call,
-  /// which [schedulableIds] now refuses.)
-  Future<void> scheduleOnce({
+  Future<bool> scheduleOnce({
     required int id,
     required NotifCategory category,
     required String title,
@@ -566,8 +511,10 @@ class NotificationService {
     String? route,
   }) async {
     try {
-      if (!_maySchedule(id)) return;
-      if (!await ensurePermission(allowPrompt: false)) return;
+      if (!_maySchedule(id) || category != NotifCategory.device) return false;
+      if (!await migrateNotifications()) return false;
+      if (!await ensurePermission(allowPrompt: false)) return false;
+      await ensureTimezone();
       final when = tz.TZDateTime.from(at, tz.local);
       await _plugin.zonedSchedule(
         id,
@@ -580,7 +527,10 @@ class NotificationService {
             UILocalNotificationDateInterpretation.absoluteTime,
         payload: route,
       );
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> cancel(int id) async {
@@ -595,9 +545,53 @@ class NotificationService {
   /// survives a full reset fires days later, about data that is gone. The
   /// per-id [cancel] cannot reach them, because the ids live in the
   /// preferences the reset is clearing at the same time.
-  Future<void> cancelAll() async {
+  @visibleForTesting
+  Future<bool> Function()? debugCancelAll;
+
+  Future<bool> cancelAll() async {
     try {
+      final cancel = debugCancelAll;
+      if (cancel != null) return await cancel();
+      await init();
       await _plugin.cancelAll();
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static const String migrationKey = 'notifications_two_alerts_v1';
+  Future<bool>? _migration;
+
+  Future<bool> migrateNotifications() async {
+    final pending = _migration;
+    if (pending != null) return pending;
+    final work = _migrateNotifications();
+    _migration = work;
+    try {
+      return await work;
+    } finally {
+      _migration = null;
+    }
+  }
+
+  Future<bool> _migrateNotifications() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      if (prefs.getBool(migrationKey) == true) return true;
+      if (!await cancelAll()) return false;
+      for (final key in const [
+        'notif_health', 'notif_recovery', 'notif_reminders', 'notif_water',
+        'notif_movement', 'notif_meds', 'notif_checkin', 'notif_winddown',
+        'notif_stepgoal', 'notif_auto_detect', 'notif_alarm_latch_failed',
+        'notif_alarm_night_check', 'notif_relay_enabled',
+      ]) {
+        if (!await prefs.setBool(key, false)) return false;
+      }
+      return await prefs.setBool(migrationKey, true);
+    } catch (_) {
+      return false;
+    }
   }
 }

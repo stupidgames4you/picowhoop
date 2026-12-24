@@ -15,12 +15,15 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:openstrap_edge/notify/notification_center.dart';
 import 'package:openstrap_edge/notify/notification_event.dart';
 import 'package:openstrap_edge/notify/notification_prefs.dart';
 import 'package:openstrap_edge/notify/tap_router.dart';
 
-NotificationEvent movementEvent({NotifPriority priority = NotifPriority.normal,
-    String? route}) {
+NotificationEvent movementEvent({
+  NotifPriority priority = NotifPriority.normal,
+  String? route,
+}) {
   return NotificationEvent(
     dedupeKey: '2026-08-22:posture:test',
     category: NotifCategory.reminders,
@@ -42,8 +45,9 @@ void main() {
       expect(classOf(movementEvent()), NotifClass.prompt);
       // An id-carrying payload resolves through routePath.
       expect(
-          classOf(movementEvent(route: '$kRouteMovement?id=abc')),
-          NotifClass.prompt);
+        classOf(movementEvent(route: '$kRouteMovement?id=abc')),
+        NotifClass.prompt,
+      );
     });
 
     test('a low-priority event on the same route stays dropped', () {
@@ -54,33 +58,31 @@ void main() {
 
     test('other reminders events on the shared routes stay dropped', () {
       NotificationEvent ev(String route) => NotificationEvent(
-            dedupeKey: '2026-08-22:x',
-            category: NotifCategory.reminders,
-            title: 'x',
-            body: '',
-            date: '2026-8-22',
-            route: route,
-          );
+        dedupeKey: '2026-08-22:x',
+        category: NotifCategory.reminders,
+        title: 'x',
+        body: '',
+        date: '2026-8-22',
+        route: route,
+      );
       expect(classOf(ev('/today')), isNull);
       expect(classOf(ev('/today/movementX')), isNull); // prefix games fail
     });
   });
 
   group('shouldFireOs', () {
-    test('fires when movementEnabled is on, outside quiet hours', () async {
-      // OPT-IN: the shipped default has the switch off, which is exactly what
-      // the next test pins. Turn it on to assert the pass-through.
-      final prefs =
-          (await NotificationPrefs.load()).copyWith(movementEnabled: true);
-      final minuteOfDay = DateTime.now().hour * 60 + DateTime.now().minute;
-      if (!prefs.inQuietHours(minuteOfDay)) {
-        expect(prefs.shouldFireOs(movementEvent(), minuteOfDay), isTrue);
-      }
+    test('movement prompts are refused even when enabled', () async {
+      SharedPreferences.setMockInitialValues({
+        'notif_movement': true,
+        'notif_reminders': true,
+      });
+      expect(await NotificationCenter.instance.emit(movementEvent()), isFalse);
     });
 
     test("the movement switch stops the movement prompt", () async {
-      final prefs =
-          (await NotificationPrefs.load()).copyWith(movementEnabled: false);
+      final prefs = (await NotificationPrefs.load()).copyWith(
+        movementEnabled: false,
+      );
       expect(prefs.shouldFireOs(movementEvent(), 12 * 60), isFalse);
     });
 

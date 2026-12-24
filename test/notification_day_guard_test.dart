@@ -33,15 +33,19 @@ import 'package:openstrap_edge/notify/notification_service.dart';
 
 const String kGuardKey = 'last_recovery_notif_day';
 final String kDay = todayLabel();
-final String kTomorrow = dayLabelOf(DateTime.now().add(const Duration(days: 1)));
-final String kYesterday =
-    dayLabelOf(DateTime.now().subtract(const Duration(days: 1)));
+final String kTomorrow = dayLabelOf(
+  DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day + 1),
+);
+final String kYesterday = dayLabelOf(
+  DateTime.now().subtract(const Duration(days: 1)),
+);
 
 NotificationEvent _dayException({String? day}) {
   final d = day ?? kDay;
   return NotificationEvent(
     dedupeKey: '$d:exception',
-    category: NotifCategory.health,
+    category: NotifCategory.device,
+    osId: NotificationService.idLowBattery,
     priority: NotifPriority.normal,
     title: 'Low readiness today',
     body: 'Your recovery markers are below your usual range — ease off.',
@@ -54,8 +58,10 @@ class _Sink {
   final List<String> shown = [];
   bool grant;
   _Sink({this.grant = true});
-  Future<bool> call(NotificationEvent e,
-      {bool allowPermissionPrompt = true}) async {
+  Future<bool> call(
+    NotificationEvent e, {
+    bool allowPermissionPrompt = true,
+  }) async {
     if (!grant) return false;
     shown.add(e.dedupeKey);
     return true;
@@ -66,10 +72,10 @@ class _Sink {
 /// non-critical event is deterministically suppressed regardless of the
 /// wall-clock the test happens to run at.
 Map<String, Object> _quietAllDay() => {
-      'notif_quiet_enabled': true,
-      'notif_quiet_start': 0,
-      'notif_quiet_end': 1440,
-    };
+  'notif_quiet_enabled': true,
+  'notif_quiet_start': 0,
+  'notif_quiet_end': 1440,
+};
 
 /// The mirror of [_quietAllDay], for the cases that expect a present to SUCCEED.
 ///
@@ -84,28 +90,42 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   final original = NotificationCenter.instance.presentSink;
-  tearDown(() => NotificationCenter.instance.presentSink = original);
+  tearDown(() {
+    NotificationCenter.instance.presentSink = original;
+    NotificationCenter.instance.clock = DateTime.now;
+  });
 
   setUp(() {
     NotificationIds.instance.resetForTest();
+    final now = DateTime.now();
+    NotificationCenter.instance.clock = () =>
+        DateTime(now.year, now.month, now.day, 12);
   });
 
   group('emit reports whether the event actually reached the OS', () {
     test('returns false when quiet hours suppress it', () async {
       SharedPreferences.setMockInitialValues(_quietAllDay());
+      final d = DateTime.now();
+      NotificationCenter.instance.clock = () =>
+          DateTime(d.year, d.month, d.day, 7, 59);
       final sink = _Sink();
       NotificationCenter.instance.presentSink = sink.call;
       expect(await NotificationCenter.instance.emit(_dayException()), isFalse);
       expect(sink.shown, isEmpty);
     });
 
-    test('returns false when the OS present is refused (permission denied)',
-        () async {
-      SharedPreferences.setMockInitialValues(_quietNever());
-      final sink = _Sink(grant: false);
-      NotificationCenter.instance.presentSink = sink.call;
-      expect(await NotificationCenter.instance.emit(_dayException()), isFalse);
-    });
+    test(
+      'returns false when the OS present is refused (permission denied)',
+      () async {
+        SharedPreferences.setMockInitialValues(_quietNever());
+        final sink = _Sink(grant: false);
+        NotificationCenter.instance.presentSink = sink.call;
+        expect(
+          await NotificationCenter.instance.emit(_dayException()),
+          isFalse,
+        );
+      },
+    );
 
     test('returns true on a real present', () async {
       SharedPreferences.setMockInitialValues(_quietNever());
@@ -120,6 +140,9 @@ void main() {
     test('a quiet-hours suppression does NOT burn the day guard, and the '
         'retry once quiet hours end still fires', () async {
       SharedPreferences.setMockInitialValues(_quietAllDay());
+      final d = DateTime.now();
+      NotificationCenter.instance.clock = () =>
+          DateTime(d.year, d.month, d.day, 7, 59);
       final sink = _Sink();
       NotificationCenter.instance.presentSink = sink.call;
 
@@ -131,12 +154,17 @@ void main() {
       );
       expect(firstTry, isFalse);
       final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getString(kGuardKey), isNull,
-          reason: 'the guard must not be consumed by an event that never '
-              'reached the user');
+      expect(
+        prefs.getString(kGuardKey),
+        isNull,
+        reason:
+            'the guard must not be consumed by an event that never '
+            'reached the user',
+      );
 
       // Quiet hours over — the next derive pass must still be able to fire.
-      await prefs.setBool('notif_quiet_enabled', false);
+      NotificationCenter.instance.clock = () =>
+          DateTime(d.year, d.month, d.day, 12);
       final retry = await NotificationCenter.instance.emitOncePerDay(
         prefsKey: kGuardKey,
         dayId: kDay,
@@ -147,47 +175,63 @@ void main() {
       expect(prefs.getString(kGuardKey), kDay);
     });
 
-    test('a permission-denied no-op does NOT burn the day guard either',
-        () async {
-      SharedPreferences.setMockInitialValues(_quietNever());
-      final sink = _Sink(grant: false);
-      NotificationCenter.instance.presentSink = sink.call;
+    test(
+      'a permission-denied no-op does NOT burn the day guard either',
+      () async {
+        SharedPreferences.setMockInitialValues(_quietNever());
+        final sink = _Sink(grant: false);
+        NotificationCenter.instance.presentSink = sink.call;
 
-      expect(
-        await NotificationCenter.instance.emitOncePerDay(
-            prefsKey: kGuardKey, dayId: kDay, e: _dayException()),
-        isFalse,
-      );
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getString(kGuardKey), isNull);
+        expect(
+          await NotificationCenter.instance.emitOncePerDay(
+            prefsKey: kGuardKey,
+            dayId: kDay,
+            e: _dayException(),
+          ),
+          isFalse,
+        );
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString(kGuardKey), isNull);
 
-      sink.grant = true;
-      expect(
-        await NotificationCenter.instance.emitOncePerDay(
-            prefsKey: kGuardKey, dayId: kDay, e: _dayException()),
-        isTrue,
-      );
-      expect(prefs.getString(kGuardKey), kDay);
-    });
+        sink.grant = true;
+        expect(
+          await NotificationCenter.instance.emitOncePerDay(
+            prefsKey: kGuardKey,
+            dayId: kDay,
+            e: _dayException(),
+          ),
+          isTrue,
+        );
+        expect(prefs.getString(kGuardKey), kDay);
+      },
+    );
 
-    test('a real present consumes the guard, and the same day never re-fires',
-        () async {
-      SharedPreferences.setMockInitialValues(_quietNever());
-      final sink = _Sink();
-      NotificationCenter.instance.presentSink = sink.call;
+    test(
+      'a real present consumes the guard, and the same day never re-fires',
+      () async {
+        SharedPreferences.setMockInitialValues(_quietNever());
+        final sink = _Sink();
+        NotificationCenter.instance.presentSink = sink.call;
 
-      expect(
-        await NotificationCenter.instance.emitOncePerDay(
-            prefsKey: kGuardKey, dayId: kDay, e: _dayException()),
-        isTrue,
-      );
-      expect(
-        await NotificationCenter.instance.emitOncePerDay(
-            prefsKey: kGuardKey, dayId: kDay, e: _dayException()),
-        isFalse,
-      );
-      expect(sink.shown.length, 1);
-    });
+        expect(
+          await NotificationCenter.instance.emitOncePerDay(
+            prefsKey: kGuardKey,
+            dayId: kDay,
+            e: _dayException(),
+          ),
+          isTrue,
+        );
+        expect(
+          await NotificationCenter.instance.emitOncePerDay(
+            prefsKey: kGuardKey,
+            dayId: kDay,
+            e: _dayException(),
+          ),
+          isFalse,
+        );
+        expect(sink.shown.length, 1);
+      },
+    );
 
     test('a NEW day is a fresh guard', () async {
       SharedPreferences.setMockInitialValues({
@@ -199,39 +243,52 @@ void main() {
 
       expect(
         await NotificationCenter.instance.emitOncePerDay(
-            prefsKey: kGuardKey, dayId: kDay, e: _dayException()),
+          prefsKey: kGuardKey,
+          dayId: kDay,
+          e: _dayException(),
+        ),
         isFalse,
       );
+      final today = DateTime.now();
+      final tomorrow = DateTime(today.year, today.month, today.day + 1, 12);
+      NotificationCenter.instance.clock = () =>
+          DateTime(tomorrow.year, tomorrow.month, tomorrow.day, 12);
       expect(
         await NotificationCenter.instance.emitOncePerDay(
-            prefsKey: kGuardKey,
-            dayId: kTomorrow,
-            e: _dayException(day: kTomorrow)),
+          prefsKey: kGuardKey,
+          dayId: kTomorrow,
+          e: _dayException(day: kTomorrow),
+        ),
         isTrue,
       );
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getString(kGuardKey), kTomorrow);
     });
 
-    test('a day that has already passed never fires, however unspent its guard',
-        () async {
-      // Notifications denied on the 10th → the guard is deliberately NOT
-      // burned. Band goes in a drawer. Notifications re-enabled on the 16th:
-      // the callers still read the same last row, so without a recency gate
-      // "step goal reached" fires about a day the user wore nothing.
-      SharedPreferences.setMockInitialValues(_quietNever());
-      final sink = _Sink();
-      NotificationCenter.instance.presentSink = sink.call;
+    test(
+      'a day that has already passed never fires, however unspent its guard',
+      () async {
+        // Notifications denied on the 10th → the guard is deliberately NOT
+        // burned. Band goes in a drawer. Notifications re-enabled on the 16th:
+        // the callers still read the same last row, so without a recency gate
+        // "step goal reached" fires about a day the user wore nothing.
+        SharedPreferences.setMockInitialValues(_quietNever());
+        final sink = _Sink();
+        NotificationCenter.instance.presentSink = sink.call;
 
-      expect(
-        await NotificationCenter.instance.emitOncePerDay(
-            prefsKey: kGuardKey, dayId: kYesterday, e: _dayException(day: kYesterday)),
-        isFalse,
-      );
-      expect(sink.shown, isEmpty);
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getString(kGuardKey), isNull);
-    });
+        expect(
+          await NotificationCenter.instance.emitOncePerDay(
+            prefsKey: kGuardKey,
+            dayId: kYesterday,
+            e: _dayException(day: kYesterday),
+          ),
+          isFalse,
+        );
+        expect(sink.shown, isEmpty);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString(kGuardKey), isNull);
+      },
+    );
   });
 
   // Sanity: the service singleton's permission cache must not leak between the
