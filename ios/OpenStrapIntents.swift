@@ -206,8 +206,7 @@ struct OpenStrapShortcuts: AppShortcutsProvider {
       intent: SyncPicoWhoopIntent(),
       phrases: [
         "Sync \(.applicationName)",
-        "Sync PicoWhoop",
-        "Update my PicoWhoop data",
+        "Update my \(.applicationName) data",
       ],
       shortTitle: "Sync PicoWhoop",
       systemImageName: "arrow.triangle.2.circlepath")
