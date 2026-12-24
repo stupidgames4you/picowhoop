@@ -4,6 +4,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openstrap_analytics/onehz.dart' show rsaRespRate;
 import 'package:openstrap_edge/compute/onehz_pipeline.dart';
 import 'package:openstrap_edge/health/health_energy_buckets.dart';
 import 'package:openstrap_edge/health/health_export.dart';
@@ -156,6 +157,30 @@ void main() {
     });
   });
 
+  test('removed stretches do not cost the night its breathing rate', () {
+    // A 53 bpm sleeper with a third of the night removed, breathing at several
+    // different rates: each one must come back, not just one that happens to fit.
+    for (final brpm in [10.5, 12.0, 15.0, 18.0]) {
+      final nn = <double>[], ts = <double>[];
+      var clock = 0.0;
+      while (clock < 3 * 3600000) {
+        clock += 1130 + 45 * math.sin(2 * math.pi * brpm / 60000 * clock);
+        final block = clock ~/ 300000;
+        if (block % 3 == 1) continue;
+        nn.add(
+          ts.isEmpty
+              ? 1130
+              : clock - (ts.last > clock - 2000 ? ts.last : clock - 1130),
+        );
+        ts.add(clock);
+      }
+      expect(rsaRespRate(nn, ts, artifactFraction: 0).present, isFalse);
+      final r = rsaRespRate(nn, closeBeatGaps(nn, ts), artifactFraction: 0);
+      expect(r.present, isTrue, reason: r.note);
+      expect(r.value!.brpm, closeTo(brpm, 0.5));
+    }
+  });
+
   group('healthHrvSamples', () {
     final mid = DateTime(2026, 11, 2, 3);
     final bundle = <String, dynamic>{
@@ -187,7 +212,9 @@ void main() {
       expect(s.single.start, mid);
       expect(
         healthHrvSamples(
-          {'scalars': {'rmssd': 55.0, 'sdnn': 140.0}},
+          {
+            'scalars': {'rmssd': 55.0, 'sdnn': 140.0},
+          },
           isApple: true,
           midpoint: mid,
         ),

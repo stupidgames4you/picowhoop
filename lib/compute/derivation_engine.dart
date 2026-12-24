@@ -1621,6 +1621,10 @@ import 'substrate.dart';
 // was not tracking a pulse (`quietRr`): on a real night those read ~300 ms SDNN
 // and pulled the whole night up. Nights with a restless wrist will read LOWER
 // HRV than before, and a night of nothing but scatter reads none at all.
+//
+//      Respiration reads those beats on a clock with the removed stretches
+//      closed (`closeBeatGaps`): the open holes read as a slower heart and the
+//      rate was withheld.
 const int kAlgoVersion = 88;
 /// The sibling SHAs this version was derived against, asserted against
 /// pubspec.yaml in test/db_serve_version_and_reads_test.dart.

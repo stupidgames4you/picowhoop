@@ -227,7 +227,7 @@
         "n_valid": 0,
         "nights_since_update": 0,
         "status": "calibrating",
-        "value": null,
+        "value": 12.265550239234448,
         "z": null,
         "delta": null,
         "ratio": null,
@@ -1866,14 +1866,19 @@
     },
     "respiration": {
       "rsa": {
-        "value": "—",
-        "confidence": 0.0,
+        "value": {
+          "brpm": 12.26555,
+          "peak_hz": 0.204426,
+          "power": 42430.847033,
+          "source": "rsa"
+        },
+        "confidence": 0.9,
         "tier": "HIGH",
         "inputs_used": [
           "rr_cleaned",
           "beat_times"
         ],
-        "note": "beat rate 45.079242 bpm resolves only to 22.539621 br/min — below the HF band, any peak could be an alias; rate withheld"
+        "note": "RSA HF-peak respiratory rate (Lomb-Scargle on native beat times, median of 140 300.0s sub-windows, 140 of them within 2.0 br/min of it — brpm, peak_hz and power all come from the medoid sub-window); PRV-derived; this window could resolve up to 30.0 br/min"
       },
       "cvhr_apnea": {
         "value": {
@@ -5250,7 +5255,7 @@
         "baseline_n": 0
       },
       "resp": {
-        "value": false,
+        "value": true,
         "baseline_n": 0
       },
       "temp": {
@@ -5269,7 +5274,7 @@
       "strain": null,
       "max_hr_used": null,
       "ln_rmssd": 2.990742435677954,
-      "resp_rate": null,
+      "resp_rate": 12.265550239234448,
       "skin_temp_z": null,
       "skin_temp_adc": 30004.999907394547,
       "skin_temp_coverage_frac": 0.7499,

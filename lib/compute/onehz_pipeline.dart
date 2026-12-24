@@ -458,8 +458,10 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   final stress = baevskyStressIndex(nn);
 
   // ── RESPIRATION (sleep-windowed) ───────────────────────────────────────────
+  // On the gap-closed clock: see [closeBeatGaps].
+  final respTimes = closeBeatGaps(nn, nnTimes);
   final resp = nn.length >= 30
-      ? rsaRespRate(nn, nnTimes, artifactFraction: artifactFraction)
+      ? rsaRespRate(nn, respTimes, artifactFraction: artifactFraction)
       : Metric<RespEstimate>.absent(
           tier: Tier.estimate,
           inputs_used: const ['rr_cleaned'],
@@ -491,7 +493,7 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   // ── BREATHING-RATE VARIABILITY (per-window RSA over the sleep NN) ──────────
   // Window the cleaned sleep NN into ~30-min bins, take each bin's RSA resp rate,
   // then BRV = dispersion + Theil-Sen trend of those per-window rates.
-  final respWindows = _respPerWindow(nn, nnTimes);
+  final respWindows = _respPerWindow(nn, respTimes);
   final brv = respWindows.length >= 3
       ? breathingRateVariability(respWindows)
       : Metric<BrvResult>.absent(
@@ -1801,6 +1803,29 @@ List<Map<String, num>> _hrvTimeline(
         out.add({'t': tSec, 'v': _round(rmssd, 1)});
       }
     }
+  }
+  return out;
+}
+
+/// Beat times with every hole longer than [maxGapMs] closed to one beat.
+///
+/// [quietRr] removes whole stretches, and `rsaRespRate` reads the beat rate as
+/// beats ÷ elapsed time. Left open, the holes made a 52 bpm sleeper look like
+/// 41 bpm, below what the method can resolve, so every such night lost its
+/// breathing rate. Only the respiration estimate reads this clock: each
+/// five-minute sub-window still sees real beat spacing, apart from the few that
+/// span a join.
+List<double> closeBeatGaps(
+  List<double> nnMs,
+  List<double> timesMs, {
+  double maxGapMs = 5000,
+}) {
+  final out = List<double>.of(timesMs);
+  var cut = 0.0;
+  for (var i = 1; i < timesMs.length; i++) {
+    final gap = timesMs[i] - timesMs[i - 1];
+    if (gap > maxGapMs) cut += gap - nnMs[i];
+    out[i] = timesMs[i] - cut;
   }
   return out;
 }
