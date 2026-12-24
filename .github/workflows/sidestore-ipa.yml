@@ -1,6 +1,6 @@
 # Builds an installable iPhone app without a Mac or a paid Apple account.
 #
-# Run by hand from the Actions tab. The IPA carries no Apple signature: the
+# Run by hand from the Actions tab, or push to the `iphone-build` branch. The IPA carries no Apple signature: the
 # ad-hoc one below exists only to record which entitlements the app asks for,
 # and the installer (SideStore, or a paid-team signer) replaces it. Whether an
 # installer grants HealthKit is the installer's decision, not this build's.
@@ -13,6 +13,8 @@ on:
         description: Bundle ID. Keep it the same for every build, or iOS installs a second app.
         required: true
         default: com.picowhoop.app
+  push:
+    branches: [iphone-build]
 
 permissions:
   contents: read
@@ -22,7 +24,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     env:
-      BUNDLE_ID: ${{ inputs.bundle_id }}
+      BUNDLE_ID: ${{ inputs.bundle_id || 'com.picowhoop.app' }}
       FLUTTER_SWIFT_PACKAGE_MANAGER: "false"
     steps:
       - uses: actions/checkout@v4
