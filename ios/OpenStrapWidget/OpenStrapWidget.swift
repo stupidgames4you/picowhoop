@@ -256,7 +256,7 @@ struct OpenStrapWidgetEntryView: View {
       case .accessoryInline:
         Text(entry.snap.recovery.measured
              ? "Recovery \(entry.snap.recovery.value)"
-             : "OpenStrap · \(entry.snap.recovery.value.lowercased())")
+             : "PicoWhoop · \(entry.snap.recovery.value.lowercased())")
       default: SmallView(snap: entry.snap)
       }
     }
