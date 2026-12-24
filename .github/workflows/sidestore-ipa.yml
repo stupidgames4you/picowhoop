@@ -31,7 +31,6 @@ jobs:
     timeout-minutes: 60
     env:
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.picowhoop.app' }}
-      FLUTTER_SWIFT_PACKAGE_MANAGER: "false"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,43 +46,7 @@ jobs:
           flutter-version: '3.47.4'
           channel: stable
           cache: true
-      - name: Set identifiers
-        run: |
-          set -euo pipefail
-          [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || { echo "Invalid bundle ID"; exit 1; }
-          echo "APP_GROUP=group.$BUNDLE_ID" >> "$GITHUB_ENV"
-          {
-            echo "APP_BUNDLE_IDENTIFIER = $BUNDLE_ID"
-            echo "APP_WIDGET_BUNDLE_IDENTIFIER = $BUNDLE_ID.OpenStrapWidget"
-            echo "APP_GROUP_IDENTIFIER = group.$BUNDLE_ID"
-            echo "APPLE_DEVELOPMENT_TEAM ="
-          } > ios/Config/Signing.xcconfig
-      - run: flutter pub get
-      # The committed Podfile.lock predates the current pubspec.lock.
-      - run: rm -f ios/Podfile.lock
-      - run: flutter build ios --release --no-codesign
-      - name: Package
-        run: |
-          set -euo pipefail
-          APP=build/ios/iphoneos/Runner.app
-          WIDGET="$APP/PlugIns/OpenStrapWidgetExtension.appex"
-          test -d "$WIDGET"
-          # Re-signing breaks the watch app's companion identifier.
-          rm -rf "$APP/Watch"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" = "$BUNDLE_ID"
-          for p in "$APP" "$WIDGET"; do
-            test "$(/usr/libexec/PlistBuddy -c 'Print :OpenStrapAppGroupIdentifier' "$p/Info.plist")" = "$APP_GROUP"
-          done
-          sed "s/\$(APP_GROUP_IDENTIFIER)/$APP_GROUP/" ios/Runner/Runner.entitlements > "$RUNNER_TEMP/app.plist"
-          sed "s/\$(APP_GROUP_IDENTIFIER)/$APP_GROUP/" ios/OpenStrapWidgetExtension.entitlements > "$RUNNER_TEMP/widget.plist"
-          plutil -lint "$RUNNER_TEMP/app.plist" "$RUNNER_TEMP/widget.plist"
-          codesign --force --deep --sign - "$APP"
-          codesign --force --sign - --entitlements "$RUNNER_TEMP/widget.plist" "$WIDGET"
-          codesign --force --sign - --entitlements "$RUNNER_TEMP/app.plist" "$APP"
-          codesign --verify --deep --strict "$APP"
-          mkdir Payload
-          cp -R "$APP" Payload/
-          zip -qry PicoWhoop.ipa Payload
+      - run: bash tool/build_ipa.sh
       - uses: actions/upload-artifact@v4
         with:
           name: PicoWhoop-ipa-${{ matrix.mac }}
