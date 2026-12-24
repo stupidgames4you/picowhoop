@@ -29,10 +29,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - name: Build
         working-directory: iloader
+        shell: pwsh # Git Bash puts its own link.exe ahead of Microsoft's
         run: |
           bun i --frozen-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           bunx tauri build --no-bundle
-          sha256sum src-tauri/target/release/*.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-FileHash src-tauri/target/release/*.exe | Format-List
       - uses: actions/upload-artifact@v7
         with:
           name: iloader-health
