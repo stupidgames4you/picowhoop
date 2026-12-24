@@ -111,7 +111,7 @@ Future<void> _measured(String date, double rhr, double lnRmssd) =>
 Future<String> _everyDerivedRead() async {
   final db = await LocalDb.instance;
   final out = StringBuffer();
-  for (final key in const ['rhr', 'ln_rmssd', 'readiness', 'skin_temp_adc']) {
+  for (final key in const ['rhr', 'ln_rmssd', 'readiness', 'skin_temp_night']) {
     // The production rolling-baseline loader itself, not a stand-in.
     out.writeln('window($key)=${await debugBaselineWindow(key)}');
     out.writeln('trail($key)=${await LocalDb.trailingSeriesValues(key, 90)}');
@@ -237,7 +237,7 @@ void main() {
           ),
           _obs(
             '2026-01-03T09:00:00Z',
-            'skin_temp_adc',
+            'skin_temp_night',
             999,
             kind: ObservationSource.entered,
           ),

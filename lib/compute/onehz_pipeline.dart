@@ -532,7 +532,8 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
       .where((v) => v > 0)
       .map((v) => v.toDouble())
       .toList();
-  final double? skinTempAdc = tempValid.length >= 60 ? _mean(tempValid) : null;
+  final double? skinTempAdc =
+      tempValid.length >= 60 ? _median(tempValid) : null;
   // WH-11a — how much of the night that mean is actually made of. The gate above
   // is sixty 1 Hz samples, i.e. one minute; on real hardware the temp channel
   // runs 35-90 samples/hour, so a "last night" skin temperature can be ~1.5% of
@@ -564,7 +565,8 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   // is passed rather than a fabricated clock.
   final settledTemp = nightlySkinTemp(
     [for (final v in tempValid) AdcSample(0, v)],
-    deviceFamily: d.deviceFamily,
+    // gen4's settle band was measured on the old, wrong channel.
+    deviceFamily: d.deviceFamily == 'gen5' ? 'gen5' : null,
     minSettledFraction: 0.0,
   );
   final double? skinTempSettledFrac = settledTemp.value?.settledFraction;
@@ -575,7 +577,14 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   if (skinTempAdc != null && d.skinTempAdcHistory.length >= 3) {
     final base = _mean(d.skinTempAdcHistory)!;
     final sd = _stddev(d.skinTempAdcHistory);
-    if (sd != null && sd > 0) skinTempZ = (skinTempAdc - base) / sd;
+    // Three near-identical nights must not turn one count into a huge
+    // deviation, so a WHOOP 4 spread is never taken as under two counts.
+    final spread = sd == null || d.deviceFamily == 'gen5'
+        ? sd
+        : math.max(sd, 2.0);
+    if (spread != null && spread > 0) {
+      skinTempZ = (skinTempAdc - base) / spread;
+    }
   }
 
   // ── READINESS (the canonical composite, baseline-dependent) ───────────────
@@ -1045,7 +1054,7 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
       // this is only ever a deviation from the user's OWN baseline. The two
       // never mix within one day's array — see derive_prepare.dart's
       // _skinTempFor / _skinTempUnit for the read-side gate.
-      'inputs_used': const ['skin_temp_raw', 'skin_temp_c'],
+      'inputs_used': const ['skin_temp_cand', 'skin_temp_c'],
       'note':
           'relative deviation (z) vs your baseline; raw sensor units, '
           'never an absolute °C',
@@ -1406,7 +1415,7 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
       // skin_temp_z. ALWAYS present when there's sleep+temp data (even while z is
       // still null in the ≤3-day bootstrap), so the series fills and z starts
       // computing from ~day 4. This is the series _attachHistory must feed back.
-      'skin_temp_adc': skinTempAdc,
+      'skin_temp_night': skinTempAdc,
       // WH-11a — the fraction of the sleep window the temp channel actually
       // covered. Emitted, NOT gated on: no floor is defensible until we have
       // looked at what this reads on real nights.
@@ -1728,6 +1737,12 @@ double? _mean(List<double> xs) {
     s += x;
   }
   return s / xs.length;
+}
+
+double _median(List<double> xs) {
+  final s = [...xs]..sort();
+  final m = s.length ~/ 2;
+  return s.length.isOdd ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
 double? _stddev(List<double> xs) {

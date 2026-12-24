@@ -90,7 +90,7 @@ double _ouraSkinTempC(int recTs) => 33.0 + (recTs % 9) / 10;
       'ax': 0.0,
       'ay': 0.0,
       'az': 1.0,
-      'skin_temp_raw': _gen4SkinTempRaw(r.recTs),
+      'skin_temp_cand': _gen4SkinTempRaw(r.recTs),
     });
     rrRows.add({'rec_ts': r.recTs, 'rr_ms': _gen4RrMs(r.recTs)});
   }
@@ -300,7 +300,7 @@ void main() {
             'ax': 0.0,
             'ay': 0.0,
             'az': 1.0,
-            'skin_temp_raw': _gen4SkinTempRaw(r.recTs),
+            'skin_temp_cand': _gen4SkinTempRaw(r.recTs),
           });
           rrRows.add({'rec_ts': r.recTs, 'rr_ms': _gen4RrMs(r.recTs)});
         } else if (r.oura) {

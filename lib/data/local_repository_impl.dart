@@ -856,20 +856,19 @@ class LocalRepositoryImpl extends LocalRepository {
     };
   }
 
-  /// Nights whose overnight mean passed the settled-temperature gate.
+  /// Nights with a skin temperature covering enough of the sleep to count.
   Future<int> _stableSkinTempNights() async {
-    final rows = await LocalDb.metricSeries('skin_temp_adc');
-    var stable = 0;
-    for (final row in rows) {
-      final date = row['date']?.toString();
-      if (date == null || date.isEmpty) continue;
-      final bundle = await _bundleForDate(date);
-      if (bundle == null) continue;
-      final settled =
-          (_sub(bundle, 'scalars.skin_temp_settled_frac') as num?)?.toDouble();
-      if (TemperatureCalibration.isStableNight(settled)) stable++;
-    }
-    return stable;
+    final nights = {
+      for (final r in await LocalDb.metricSeries('skin_temp_night'))
+        if (r['value'] != null) r['date'],
+    };
+    return [
+      for (final r in await LocalDb.metricSeries('skin_temp_coverage_frac'))
+        if (nights.contains(r['date']) &&
+            TemperatureCalibration.isUsableNight(
+                (r['value'] as num?)?.toDouble()))
+          r,
+    ].length;
   }
 
   /// Relative skin-temp deviation block. Present once a value exists; otherwise
@@ -878,7 +877,10 @@ class LocalRepositoryImpl extends LocalRepository {
   Future<Map<String, dynamic>> _skinTempBlock(Map<String, dynamic> b) async {
     final stableNights = await _stableSkinTempNights();
     final phase = TemperatureCalibration.phaseFor(stableNights).name;
-    final z = _scalar(b, 'skin_temp_z');
+    final z = LocalDb.isOldSkinTemp(
+            _scalar(b, 'skin_temp_adc'), _scalar(b, 'skin_temp_night'))
+        ? null
+        : _scalar(b, 'skin_temp_z');
     if (z != null) {
       // The ENVELOPE, not a bare `{'value': z}`. `Metric.isEmpty` is
       // `value == null || confidence <= 0`, so a block with no confidence read
@@ -891,7 +893,7 @@ class LocalRepositoryImpl extends LocalRepository {
         'value': z,
         'confidence': (env?['confidence'] as num?) ?? 0.5,
         'tier': (env?['tier'] as String?) ?? ana.Tier.relative,
-        'inputs_used': env?['inputs_used'] ?? const ['skin_temp_raw'],
+        'inputs_used': env?['inputs_used'] ?? const ['skin_temp_cand'],
         'note': ?env?['note'],
         'calibration_phase': phase,
         'calibration_nights': stableNights,
@@ -900,7 +902,10 @@ class LocalRepositoryImpl extends LocalRepository {
             TemperatureCalibration.nightsRemaining(stableNights),
       };
     }
-    final rawNights = (await LocalDb.metricSeries('skin_temp_adc')).length;
+    final rawNights = [
+      for (final r in await LocalDb.metricSeries('skin_temp_night'))
+        if (r['value'] != null) r,
+    ].length;
     return {
       'value': null,
       'note': 'need_baseline:have=$rawNights,need=3',
@@ -3910,7 +3915,10 @@ class LocalRepositoryImpl extends LocalRepository {
         final b = _decode(r['payload_json']);
         final dt = r['date'] as String;
         dates.add(dt);
-        final z = _scalar(b, 'skin_temp_z')?.toDouble();
+        final z = LocalDb.isOldSkinTemp(
+                _scalar(b, 'skin_temp_adc'), _scalar(b, 'skin_temp_night'))
+            ? null
+            : _scalar(b, 'skin_temp_z')?.toDouble();
         temps.add(z);
         // (cycle index, cycle day) for this row — see WH-02 above.
         int? cd, ci;

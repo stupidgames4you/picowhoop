@@ -333,7 +333,7 @@ void main() {
           (bundleFor(stages: List<String>.filled(7200, 'light'), tempEvery: 10)[
                   'scalars'] as Map)
               .cast<String, dynamic>();
-      expect(scalars['skin_temp_adc'], isNotNull);
+      expect(scalars['skin_temp_night'], isNotNull);
       expect(scalars['skin_temp_coverage_frac'] as num, closeTo(0.1, 0.001));
     });
 

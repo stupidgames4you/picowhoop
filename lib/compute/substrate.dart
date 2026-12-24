@@ -17,6 +17,7 @@ import 'dart:typed_data';
 import 'package:openstrap_analytics/onehz.dart' as ana;
 import 'package:openstrap_protocol/openstrap_protocol.dart' as proto;
 
+import '../ble/whoop4_skin_temp.dart';
 import '../data/day_label.dart';
 
 /// Minimum fraction of a nocturnal search window that must carry a REAL
@@ -695,7 +696,7 @@ Substrate decodeSubstrate(List<String> hexes) {
     // nothing this path can use. Same refusal as `LocalDb._decodeOneHzSample`.
     if (r != null && r.histVersion == 25) continue;
     if (r != null && r.tsEpoch > 0) {
-      recs.add(_Rec(r));
+      recs.add(_Rec(r, whoop4SkinTemp(proto.hexToBytes(hex))));
       continue;
     }
     final live = proto.realtimeRr(hex);
@@ -731,12 +732,8 @@ Substrate decodeSubstrate(List<String> hexes) {
     }
     spo2Red[i] = r.spo2RedRaw;
     spo2Ir[i] = r.spo2IrRaw;
-    // both deprecated: neither field is what its name says. still filled here so
-    // the substrate keeps round-tripping, but _daySkinTempCurve and the
-    // fit_quality diagnostic both derive from them and shouldn't — separate fix,
-    // it moves user-facing output and needs an algo version bump.
-    // ignore: deprecated_member_use
-    skinTemp[i] = r.skinTempRaw;
+    skinTemp[i] = recs[i].skinTemp ?? 0; // 0 = absent
+    // deprecated: not what its name says; filled so the substrate round-trips.
     // ignore: deprecated_member_use
     skinContact[i] = r.skinContact;
     // RR beats: placed at their MEASURED instant (`beatTimesMs` — the record's
@@ -882,7 +879,8 @@ int? hardwareStepsFromCounter(
 class _Rec {
   final proto.R24 r;
   final int ts;
-  _Rec(this.r) : ts = r.tsEpoch;
+  final int? skinTemp;
+  _Rec(this.r, this.skinTemp) : ts = r.tsEpoch;
 }
 
 class _Beat {

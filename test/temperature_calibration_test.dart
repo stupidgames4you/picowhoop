@@ -31,8 +31,8 @@ void main() {
   });
 
   test('stable nights require sufficient settled sleep temperature', () {
-    expect(TemperatureCalibration.isStableNight(null), isFalse);
-    expect(TemperatureCalibration.isStableNight(0.79), isFalse);
-    expect(TemperatureCalibration.isStableNight(0.80), isTrue);
+    expect(TemperatureCalibration.isUsableNight(null), isFalse);
+    expect(TemperatureCalibration.isUsableNight(0.49), isFalse);
+    expect(TemperatureCalibration.isUsableNight(0.50), isTrue);
   });
 }

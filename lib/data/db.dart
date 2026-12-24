@@ -29,6 +29,7 @@ import '../coach/coach_db.dart' show CoachDb;
 import '../compute/derivation_engine.dart' show kAlgoVersion;
 import '../ble/adapters/adapter.dart' show NeutralSample;
 import '../ble/adapters/signals.dart' show InputSignal;
+import '../ble/whoop4_skin_temp.dart';
 import '../import/import_container.dart';
 import 'coverage_resolver.dart' show CoverageInterval;
 import 'day_label.dart';
@@ -1195,6 +1196,9 @@ class LocalDb {
       // bright, dark means nothing (a sleeve or a duvet reads dark in a lit
       // room). 0 is the absent sentinel, not a reading — see _queueDecodedOneHz.
       'ambient_raw': 'INTEGER',
+      // WHOOP 4 skin temperature (relative counts), see `whoop4SkinTemp`.
+      // `skin_temp_raw` stays as stored but is no longer read as one.
+      'skin_temp_cand': 'INTEGER',
       // v43 (MT-12): the gen5 record's SECOND and THIRD temperature channels
       // (i16 ÷10 °C), decoded by protocol and dropped by the mapper until now.
       //
@@ -4122,7 +4126,10 @@ class LocalDb {
         MAX(CASE WHEN key='steps' THEN value END)          AS steps,
         MAX(CASE WHEN key='calories' THEN value END)       AS active_calories,
         MAX(CASE WHEN key='calories_total' THEN value END) AS total_calories,
-        MAX(CASE WHEN key='skin_temp_z' THEN value END)    AS skin_temp_z,
+        CASE WHEN MAX(CASE WHEN key='skin_temp_adc' THEN value END) IS NULL
+               OR MAX(CASE WHEN key='skin_temp_night' THEN value END) IS NOT NULL
+             THEN MAX(CASE WHEN key='skin_temp_z' THEN value END)
+             END                                           AS skin_temp_z,
         MAX(CASE WHEN key='lf_hf' THEN value END)          AS lf_hf,
         MAX(CASE WHEN key='hrv_cv' THEN value END)         AS hrv_cv,
         MAX(CASE WHEN key='dip_pct' THEN value END)        AS dip_pct,
@@ -4511,6 +4518,7 @@ class LocalDb {
         spo2_red_raw INTEGER,
         spo2_ir_raw INTEGER,
         skin_temp_raw INTEGER,
+        skin_temp_cand INTEGER,
         step_count INTEGER,
         step_cadence INTEGER,
         activity_class INTEGER,
@@ -5343,6 +5351,7 @@ class LocalDb {
             // raw column passthrough, same as the ble path. not read as a temp.
             // ignore: deprecated_member_use
             skinTempRaw: r.skinTempRaw,
+            skinTempCand: whoop4SkinTemp(bytes),
             // gen4 ambient-light ADC. 0 (unconfirmed optical block) is turned
             // into NULL at the write, not here — see _queueDecodedOneHz.
             ambientRaw: r.ambientRaw,
@@ -5439,6 +5448,7 @@ class LocalDb {
       'spo2_red_raw': decoded.spo2RedRaw,
       'spo2_ir_raw': decoded.spo2IrRaw,
       'skin_temp_raw': decoded.skinTempRaw,
+      'skin_temp_cand': decoded.skinTempCand,
       'step_count': decoded.stepCount,
       'step_cadence': decoded.stepCadence,
       'activity_class': decoded.activityClass,
@@ -6863,7 +6873,7 @@ class LocalDb {
     if (afterRecTs == null || afterCounter == null) {
       return db.rawQuery(
         'SELECT counter, rec_ts, hr, ax, ay, az, '
-        'spo2_red_raw, spo2_ir_raw, skin_temp_raw, '
+        'spo2_red_raw, spo2_ir_raw, skin_temp_raw, skin_temp_cand, '
         'step_count, step_cadence, activity_class, skin_temp_c, '
         'on_wrist, hr_valid, hr_alt, device_family, device_id '
         'FROM decoded_onehz '
@@ -6874,7 +6884,7 @@ class LocalDb {
     }
     return db.rawQuery(
       'SELECT counter, rec_ts, hr, ax, ay, az, '
-      'spo2_red_raw, spo2_ir_raw, skin_temp_raw, '
+      'spo2_red_raw, spo2_ir_raw, skin_temp_raw, skin_temp_cand, '
       'step_count, step_cadence, activity_class, skin_temp_c, '
       'on_wrist, hr_valid, hr_alt, device_family, device_id '
       'FROM decoded_onehz '
@@ -8081,7 +8091,7 @@ class LocalDb {
   /// today's and must not sit in the same baseline.
   ///
   /// DELIBERATELY SHORT, and it is a list of UNIT MISMATCHES, not of things
-  /// that got noisier. `skin_temp_adc` is a gen4 thermistor ADC COUNT on one
+  /// that got noisier. `skin_temp_night` is a gen4 raw COUNT on one
   /// side of a strap swap and a gen5 CENTI-DEGREE reading on the other — the
   /// same key holding two different quantities, which is a wrong number, not a
   /// less precise one. `rhr` and `rmssd` off a different wrist sensor are the
@@ -8089,7 +8099,12 @@ class LocalDb {
   /// the user's history from their own baseline to fix a bias smaller than the
   /// window it is measured over. Nothing joins this set without a measured unit
   /// difference behind it.
-  static const Set<String> familySeamKeys = {'skin_temp_adc'};
+  static const Set<String> familySeamKeys = {'skin_temp_night'};
+
+  /// Whether a day's stored `skin_temp_z` was computed from the channel that
+  /// turned out not to be a temperature. Those days carry the old nightly mean
+  /// (`skin_temp_adc`) and no [scalars] `skin_temp_night`. Kept, never shown.
+  static bool isOldSkinTemp(num? adc, num? night) => adc != null && night == null;
 
   /// Day labels whose scalars were measured by a DIFFERENT band family than the
   /// most recent stamped day — the mask for [familySeamKeys] baselines.
@@ -8961,6 +8976,27 @@ class LocalDb {
   /// seed-versus-band comparison — where a foreign algorithm's output is not
   /// the same measurement.
   static Future<List<Map<String, dynamic>>> metricSeries(
+    String key, {
+    int? limit,
+    bool measuredOnly = false,
+  }) async {
+    if (key == 'skin_temp_z') {
+      Future<Set<Object?>> dates(String k) async => {
+        for (final r in await _metricSeries(k))
+          if (r['value'] != null) r['date'],
+      };
+      final old = (await dates('skin_temp_adc'))
+          .difference(await dates('skin_temp_night'));
+      final rows = [
+        for (final r in await _metricSeries(key, measuredOnly: measuredOnly))
+          if (!old.contains(r['date'])) r,
+      ];
+      return limit == null ? rows : rows.take(limit).toList();
+    }
+    return _metricSeries(key, limit: limit, measuredOnly: measuredOnly);
+  }
+
+  static Future<List<Map<String, dynamic>>> _metricSeries(
     String key, {
     int? limit,
     bool measuredOnly = false,

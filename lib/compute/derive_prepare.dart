@@ -484,7 +484,7 @@ class _PrepareAccumulator {
   /// WHAT THIS DOES NOT CATCH, and cannot today: a change of UNIT within one
   /// family. A warranty-replacement WHOOP 4 stamps `gen4` exactly like the one
   /// it replaced, so the singleton test passes and one thermistor calibration
-  /// is applied across two physical units' ADC counts — `skin_temp_raw` then
+  /// is applied across two physical units' counts — `skin_temp_cand` then
   /// gets z-scored straight across the seam. Nothing on a `decoded_onehz` row
   /// distinguishes two units: `counter` is flash-local and resets on reboot,
   /// and the one real per-unit identifier the app holds (the HELLO serial, via
@@ -646,7 +646,7 @@ class _PrepareAccumulator {
       az.add(_num(row?['az'])?.toDouble() ?? 0);
       spo2Red.add(_num(row?['spo2_red_raw'])?.toInt() ?? 0);
       spo2Ir.add(_num(row?['spo2_ir_raw'])?.toInt() ?? 0);
-      // gen4 stores skin temp as a raw ADC count (`skin_temp_raw`); gen5 v18
+      // gen4 stores skin temp as a raw count (`skin_temp_cand`); gen5 v18
       // decodes it to °C and stores THAT (`skin_temp_c`), leaving skin_temp_raw
       // NULL on every row. Reading only the gen4 column meant a WHOLE gen5
       // install never produced a skin-temp reading and readiness ran on three
@@ -657,7 +657,8 @@ class _PrepareAccumulator {
       // gen4 → gen5 mid-history steps the baseline once; the z re-settles.
       // See [_skinTempFor]/[_skinTempUnit] for the ONE-UNIT-PER-DAY guard
       // that stops a second device's other unit from mixing into this array.
-      final tempRaw = _num(row?['skin_temp_raw'])?.toInt();
+      // `skin_temp_raw` is never a fallback: it is not a temperature.
+      final tempRaw = _num(row?['skin_temp_cand'])?.toInt();
       final tempC = _num(row?['skin_temp_c'])?.toDouble();
       skinTemp.add(_skinTempFor(tempRaw, tempC));
       // NO skin contact on the decoded path, and no column to read: the byte the

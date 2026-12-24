@@ -16,6 +16,11 @@ class Sample {
   final int? spo2IrRaw;
   final int? skinTempRaw;
 
+  /// The WHOOP 4's skin temperature, relative counts. See `whoop4SkinTemp`.
+  /// NULL on rows stored before the column existed; never filled from
+  /// [skinTempRaw], which is not a temperature.
+  final int? skinTempCand;
+
   // ── Fields only a gen5 band sends (all null on gen4) ───────────────────────
   // NULL means "this band never reported it", and that is NOT the same as zero:
   // a fabricated 0-step day or a 0 °C skin temperature reads as real data
@@ -161,6 +166,7 @@ class Sample {
     this.spo2RedRaw,
     this.spo2IrRaw,
     this.skinTempRaw,
+    this.skinTempCand,
     this.stepCount,
     this.stepCadence,
     this.activityClass,
@@ -192,6 +198,7 @@ class Sample {
     spo2RedRaw: spo2RedRaw,
     spo2IrRaw: spo2IrRaw,
     skinTempRaw: skinTempRaw,
+    skinTempCand: skinTempCand,
     stepCount: stepCount,
     stepCadence: stepCadence,
     activityClass: activityClass,

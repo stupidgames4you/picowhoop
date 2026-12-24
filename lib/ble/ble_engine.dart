@@ -46,6 +46,7 @@ import '../data/db.dart';
 import '../data/models.dart';
 import '../platform/tasker_bridge.dart';
 import '../sync/paired_device.dart' show cleanDeviceLabel;
+import 'whoop4_skin_temp.dart';
 import '../sync/sync_policy.dart';
 import 'adapters/_registry.dart';
 import 'android_native_name.dart';
@@ -4933,6 +4934,7 @@ class BleEngine {
           // temperature — that's what the deprecation is warning about.
           // ignore: deprecated_member_use
           skinTempRaw: r.skinTempRaw,
+          skinTempCand: whoop4SkinTemp(decodeTarget),
           // gen4 ambient-light ADC (u16 @inner[70]). Decoded on every
           // historical record since forever and thrown away here — this was
           // the ONLY hole left in SD-04: the column, the Sample field and the

@@ -57,7 +57,7 @@ void main() {
         'ln_rmssd': 4.0,
         'rhr': 55.0,
         'resp_rate': 14.0,
-        'skin_temp_adc': 3000.0,
+        'skin_temp_night': 3000.0,
         'rmssd': 60.0,
       },
     );
@@ -157,7 +157,7 @@ void main() {
           'ln_rmssd': [for (var i = 0; i < 20; i++) 4.0],
           'rhr': [for (var i = 0; i < 20; i++) 55.0],
           'resp_rate': [for (var i = 0; i < 20; i++) 14.0],
-          'skin_temp_adc': [for (var i = 0; i < 20; i++) 3000.0],
+          'skin_temp_night': [for (var i = 0; i < 20; i++) 3000.0],
           'rmssd': [for (var i = 0; i < 20; i++) 60.0],
         },
       }),

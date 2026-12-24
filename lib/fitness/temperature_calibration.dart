@@ -11,14 +11,13 @@ class TemperatureCalibration {
   static const int preliminaryNights = 7;
   static const int establishedNights = 14;
 
-  /// Share of the sleep window the strap spent at skin temperature (see
-  /// `skin_temp_settled_frac` in the day bundle). Matches readiness's temp gate.
-  static const double minSettledFraction = 0.80;
+  /// Share of the time in bed with a reading (`skin_temp_coverage_frac`).
+  static const double minCoverage = 0.50;
 
-  /// A night counts toward calibration only when temp was measured and the
-  /// strap was settled long enough to trust the overnight mean.
-  static bool isStableNight(double? settledFraction) =>
-      settledFraction != null && settledFraction >= minSettledFraction;
+  /// A night counts toward calibration when temperature was measured for at
+  /// least half of it.
+  static bool isUsableNight(double? coverage) =>
+      coverage != null && coverage >= minCoverage;
 
   static TemperatureCalibrationPhase phaseFor(int nights) {
     if (nights < preliminaryNights) {

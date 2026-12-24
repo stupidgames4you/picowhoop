@@ -190,7 +190,7 @@ void main() {
   test('a strap swap is masked PER-METRIC, and only where the units differ',
       () async {
     await _useFreshDb('family_seam_test.db');
-    // Three gen4 nights, then the athlete swaps to a gen5. `skin_temp_adc` is
+    // Three gen4 nights, then the athlete swaps to a gen5. `skin_temp_night` is
     // ADC COUNTS on one side of that seam and CENTI-DEGREES on the other,
     // under one key, feeding one baseline — this is live today with no second
     // device involved.
@@ -206,7 +206,7 @@ void main() {
         windowJson: '{}',
         source: 'band',
         deviceFamily: d.$2,
-        series: {'rhr': 55, 'skin_temp_adc': 30000},
+        series: {'rhr': 55, 'skin_temp_night': 30000},
       );
     }
     // Foreign = not the newest stamped family. The gen5 night is the CURRENT
@@ -215,7 +215,7 @@ void main() {
     // ...and only skin temp. RHR off a different WHOOP is the same quantity
     // measured slightly differently — masking it would delete real history to
     // fix a bias smaller than the window it is measured over.
-    expect(LocalDb.familySeamKeys, {'skin_temp_adc'});
+    expect(LocalDb.familySeamKeys, {'skin_temp_night'});
 
     // A day with NO stamp is UNKNOWN, never foreign — every day written before
     // the column existed reads NULL, and dropping those would empty a real
@@ -241,7 +241,7 @@ void main() {
         windowJson: '{}',
         source: 'band',
         deviceFamily: 'gen4',
-        series: {'skin_temp_adc': 30000},
+        series: {'skin_temp_night': 30000},
       );
     }
     expect(await LocalDb.foreignFamilyDates(), isEmpty);

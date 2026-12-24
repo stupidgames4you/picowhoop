@@ -166,7 +166,7 @@
         "confidence": 0.0,
         "tier": "ESTIMATE",
         "inputs_used": [],
-        "note": "need_baseline:have=0,need=14"
+        "note": "need_baseline:have=0,need=14 Refused: temp: no settled fraction measured for this night — an ungated nightly mean cannot tell skin from a warming strap."
       },
       "strain": {
         "value": "—",
@@ -242,7 +242,7 @@
         "n_valid": 0,
         "nights_since_update": 0,
         "status": "calibrating",
-        "value": 30004.999907394547,
+        "value": 30005.0,
         "z": null,
         "delta": null,
         "ratio": null,
@@ -2044,7 +2044,7 @@
         "confidence": 0,
         "tier": "RELATIVE",
         "inputs_used": [
-          "skin_temp_raw",
+          "skin_temp_cand",
           "skin_temp_c"
         ],
         "note": "relative deviation (z) vs your baseline; raw sensor units, never an absolute °C"
@@ -5261,9 +5261,9 @@
       "temp": {
         "value": true,
         "baseline_n": 0,
-        "settled_frac": 1.0
+        "settled_frac": null
       },
-      "note": "need_baseline:have=0,need=14"
+      "note": "need_baseline:have=0,need=14 Refused: temp: no settled fraction measured for this night — an ungated nightly mean cannot tell skin from a warming strap."
     },
     "scalars": {
       "rhr": 62.996664813785436,
@@ -5276,9 +5276,9 @@
       "ln_rmssd": 2.990742435677954,
       "resp_rate": 12.265550239234448,
       "skin_temp_z": null,
-      "skin_temp_adc": 30004.999907394547,
+      "skin_temp_night": 30005.0,
       "skin_temp_coverage_frac": 0.7499,
-      "skin_temp_settled_frac": 1.0,
+      "skin_temp_settled_frac": null,
       "sdnn": 14.141480728476779,
       "prsa_dc": 14.998,
       "prsa_dc_anchors": 4319.0,

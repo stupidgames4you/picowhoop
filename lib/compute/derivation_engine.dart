@@ -1625,6 +1625,13 @@ import 'substrate.dart';
 //      Respiration reads those beats on a clock with the removed stretches
 //      closed (`closeBeatGaps`): the open holes read as a slower heart and the
 //      rate was withheld.
+//
+//      WHOOP 4 skin temperature comes from the record's real temperature field
+//      (`whoop4SkinTemp`), not the u16 beside it that follows ambient light.
+//      The nightly value is a median under a NEW key, `skin_temp_night`, so no
+//      old count can enter the baseline, and old deviations are not shown.
+//      Readiness takes no temperature from this band until a settle band for
+//      the new field has been measured.
 const int kAlgoVersion = 88;
 /// The sibling SHAs this version was derived against, asserted against
 /// pubspec.yaml in test/db_serve_version_and_reads_test.dart.
@@ -1962,7 +1969,7 @@ class _BaselineHistoryCache {
     'rmssd',
     'rhr',
     'resp_rate',
-    'skin_temp_adc',
+    'skin_temp_night',
     'readiness',
     // Per-day high quantile of the calibration-invariant dynamic accel
     // amplitude. The 1 Hz activity estimator's floor is anchored on the MEDIAN
@@ -2032,7 +2039,7 @@ class _BaselineHistoryCache {
   /// A SECOND, NARROWER MASK rides along: days measured by a different BAND
   /// FAMILY, applied only to [LocalDb.familySeamKeys]. That one is not about a
   /// foreign algorithm — it is this app's own maths over a sensor whose units
-  /// differ (`skin_temp_adc` is a gen4 ADC count on one side of a strap swap
+  /// differ (`skin_temp_night` is a gen4 ADC count on one side of a strap swap
   /// and a gen5 centi-degree on the other), so it is masked PER-METRIC rather
   /// than blanket: a family seam that only makes a number noisier (RHR, RMSSD)
   /// stays in the window. Empty for a user who has never changed generation,
@@ -2130,7 +2137,7 @@ class _BaselineHistoryCache {
     String fmt(double? v) => v == null ? 'na' : (v * 100).round().toString();
     final rhr = values('rhr');
     final rmssd = values('rmssd');
-    final temp = values('skin_temp_adc');
+    final temp = values('skin_temp_night');
     final resp = values('resp_rate');
     final readiness = values('readiness');
     final signature =
@@ -2144,7 +2151,7 @@ class _BaselineHistoryCache {
         'rmssd': rmssd,
         'rhr': rhr,
         'resp_rate': resp,
-        'skin_temp_adc': temp,
+        'skin_temp_night': temp,
         'readiness': readiness,
       },
       'rolling': {
@@ -4525,7 +4532,7 @@ class DerivationEngine {
         // RAW nightly ADC mean — the baseline series for skin_temp_z. Written
         // EVERY day (even during the bootstrap window where skin_temp_z is null)
         // so the baseline fills and z begins computing from ~day 4.
-        'skin_temp_adc': sc('skin_temp_adc'),
+        'skin_temp_night': sc('skin_temp_night'),
         'dip_pct': sc('dip_pct'),
         // Headline 0–21 strain (for trend/sparkline); raw TRIMP kept too.
         // Written even when NULL: an abstaining day must overwrite a value a
@@ -4855,11 +4862,11 @@ class DerivationEngine {
     // Robust nocturnal RMSSD history (the `rmssd` series) — feeds the EWMA hrv
     // baseline so its center matches today's headline RMSSD (same metric).
     m['rmssd_history'] = history.valuesBefore('rmssd', date);
-    // BASELINE for skin_temp_z is the RAW nightly ADC-mean series (`skin_temp_adc`),
+    // BASELINE for skin_temp_z is the RAW nightly ADC-mean series (`skin_temp_night`),
     // NOT the z-score series. Feeding z-scores back as the baseline was a unit
     // mismatch that left z permanently null. The raw mean is stored every day so
     // this series fills and z starts computing once ≥3 days exist.
-    m['skin_temp_adc_history'] = history.valuesBefore('skin_temp_adc', date);
+    m['skin_temp_adc_history'] = history.valuesBefore('skin_temp_night', date);
     // TS-03/TS-04 — the observed ceiling this day's ZONES are banded on. A max,
     // not a window (see [maxBefore]), and strictly before today so a day is
     // never banded on a ceiling its own session set.
@@ -5302,7 +5309,10 @@ class DerivationEngine {
       'rmssd': col('rmssd') ?? sc('rmssd'),
       'readiness': col('readiness') ?? sc('readiness'),
       'resp_rate': sc('resp_rate'),
-      'skin_temp_z': sc('skin_temp_z'),
+      'skin_temp_z':
+          LocalDb.isOldSkinTemp(sc('skin_temp_adc'), sc('skin_temp_night'))
+          ? null
+          : sc('skin_temp_z'),
       'trimp': sc('trimp'),
       // Headline 0–21 strain, daily steps, nap minutes — feed Sleep/Strain Coach
       // + VO₂max/Fitness Age in the cross-day rollup.

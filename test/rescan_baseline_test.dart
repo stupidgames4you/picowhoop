@@ -63,7 +63,7 @@ void main() {
         'rhr': rhr,
         'rmssd': rmssd,
         'readiness': readiness,
-        'skin_temp_adc': skinTempAdc,
+        'skin_temp_night': skinTempAdc,
         'resp_rate': resp,
       },
     );

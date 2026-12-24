@@ -845,7 +845,7 @@ typedef _Circadian = ({
 /// same circadian rhythm the battery measures — but M10/L5 are then the most- and
 /// least-ACTIVE-HR windows, not step counts, and RA is an HR amplitude ratio. The
 /// note on each envelope says so. Skin temperature is deliberately NOT used: the
-/// only stored temperature channel is `skin_temp_raw`, which is not a temperature.
+/// only stored WHOOP 4 channel is relative and slow, and is not hourly-profiled.
 ///
 /// DAY ADMISSION. A day enters only when all 24 local-hour bins are covered
 /// (≥5 real minutes each, enforced upstream in `_hourlyHrProfile`). Missing hours
