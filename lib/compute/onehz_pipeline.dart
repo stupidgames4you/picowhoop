@@ -993,7 +993,7 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
     // it names a sibling metric rather than the input that is actually missing.
     'strain': {
       ...strainMetric.toJson(),
-      if (strainValue != null) 'value': strainValue,
+      'value': ?strainValue,
       if (!strainMetric.present)
         'note': strainAbsentNote ?? strainMetric.note ?? kUnknownAbsenceNote,
     },
