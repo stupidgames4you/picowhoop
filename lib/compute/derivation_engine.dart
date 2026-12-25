@@ -55,6 +55,7 @@ import 'onehz_pipeline.dart';
 import 'step_cadence.dart';
 import 'profile.dart';
 import 'still_stress.dart';
+import 'strain_so_far.dart';
 import 'substrate.dart';
 
 /// Analytics/bundle version — bump to force a recompute of non-finalized days.
@@ -1651,7 +1652,11 @@ import 'substrate.dart';
 // v91 — `series.still_hr`: mean heart rate of the awake five-minute stretches
 //      spent sitting still, which the stress score ranks against earlier days
 //      (still_stress.dart). No existing number changes.
-const int kAlgoVersion = 91;
+//
+// v92 — a day's strain keeps the highest point it reached instead of falling
+//      back through quiet hours (strain_so_far.dart). `scalars.strain` and
+//      `series.strain_curve` move; TRIMP and workout strain do not.
+const int kAlgoVersion = 92;
 /// The sibling SHAs this version was derived against, asserted against
 /// pubspec.yaml in test/db_serve_version_and_reads_test.dart.
 ///
@@ -6398,7 +6403,14 @@ class DerivationEngine {
             quietHrr: ana.quietWakingHrr,
             female: _workoutSex(sex) == 'female',
           );
-          if (score.present) strain = score.value;
+          if (score.present && score.value != null) {
+            strain = strainSoFar(
+              perMin,
+              restingHr: rhrForTrimp,
+              maxHr: hrMax,
+              female: _workoutSex(sex) == 'female',
+            ).fold<double>(score.value!, math.max);
+          }
         }
         // Every named input was there and the scorer still abstained. We do not
         // know why; saying so is the honest floor, and it is what the rule

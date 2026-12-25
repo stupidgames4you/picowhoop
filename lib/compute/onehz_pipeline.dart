@@ -38,6 +38,7 @@ import 'step_cadence.dart' show cadenceSpmForMinutes;
 // the ONE definition of "the UTC offset in effect at this instant" in the tree,
 // and a second copy here would be the exact drift SLP-09's timezone guard is
 // about.
+import 'strain_so_far.dart';
 import 'substrate.dart' show tzOffsetSecondsAt;
 
 const MetricCfg _skinTempAdcCfg = MetricCfg(
@@ -872,6 +873,16 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
     quietHrr: quietWakingHrr,
     female: workoutSex(sex) == 'female',
   );
+  // The day keeps its highest point (strain_so_far.dart). The metric above
+  // still decides whether there is a strain at all, and how sure it is.
+  final strainValue = !strainMetric.present
+      ? null
+      : strainSoFar(
+          perMin,
+          restingHr: rhrForTrimp,
+          maxHr: hrMax,
+          female: workoutSex(sex) == 'female',
+        ).fold<double>(strainMetric.value!, math.max);
 
   // ── curve series for the UI ────────────────────────────────────────────────
   final hrCurve = _downsampleHr(d.dayTsSec, d.dayHr);
@@ -982,6 +993,7 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
     // it names a sibling metric rather than the input that is actually missing.
     'strain': {
       ...strainMetric.toJson(),
+      if (strainValue != null) 'value': strainValue,
       if (!strainMetric.present)
         'note': strainAbsentNote ?? strainMetric.note ?? kUnknownAbsenceNote,
     },
@@ -1125,7 +1137,7 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
       'note': zCapNote,
     };
   }
-  final strainScalar = strainMetric.present ? strainMetric.value : null;
+  final strainScalar = strainValue;
 
   // ── STRESS: Baevsky SI → a transparent 0–100 score (log-mapped over the
   //    plausible resting SI range [20, 600]). Resting autonomic tension; the
@@ -1717,42 +1729,16 @@ List<Map<String, num>> _strainCurve(
       sex == null) {
     return const [];
   }
-  // Banister's sex constants, via the ONE shared weighting factor. This used to
-  // inline `exp(b·hrr)` and drop the 0.64/0.86 scale coefficient entirely, so
-  // the curve accumulated a TRIMP 1.5625× the day's own — the curve and the
-  // headline were never on the same scale. It matters more now: the headline
-  // subtracts a baseline priced with `banisterY`, so a curve accumulating
-  // without it would be netted against an allowance from a different formula.
-  final female = workoutSex(sex) == 'female';
-  final reserve = maxHr - restingHr;
-  var trimp = 0.0;
-  var wakeMin = 0.0;
-  final out = <Map<String, num>>[];
-  for (final p in wakeHr) {
-    var hrr = (p.hr - restingHr) / reserve;
-    if (hrr < 0) hrr = 0;
-    if (hrr > 1) hrr = 1;
-    trimp += hrr * StrainScorer.banisterY(hrr, female: female);
-    // The baseline grows with the wake window ALREADY elapsed, so the curve
-    // stays flat through quiet waking and climbs only on real effort — rather
-    // than charging a whole day's allowance against the first minute.
-    wakeMin += 1;
-    out.add({
-      't': p.tsSec,
-      'v': _round(
-        strainScore(
-          trimp,
-          wakeMinutes: wakeMin,
-          // Reference level, not this user's — see onehz_pipeline's
-          // `strainMetric` for why, and edge#226 for the fix.
-          quietHrr: quietWakingHrr,
-          female: female,
-        ),
-        2,
-      ),
-    });
-  }
-  return out;
+  final soFar = strainSoFar(
+    [for (final p in wakeHr) p.hr],
+    restingHr: restingHr,
+    maxHr: maxHr,
+    female: workoutSex(sex) == 'female',
+  );
+  return [
+    for (var i = 0; i < soFar.length; i++)
+      {'t': wakeHr[i].tsSec, 'v': _round(soFar[i], 2)},
+  ];
 }
 
 double? _mean(List<double> xs) {
