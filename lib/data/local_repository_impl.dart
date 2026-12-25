@@ -23,6 +23,7 @@ import '../compute/hr_max.dart';
 import '../compute/manual_session.dart';
 import '../compute/onehz_pipeline.dart' show kUnknownAbsenceNote, needInputNote;
 import '../compute/profile.dart';
+import '../compute/still_stress.dart';
 import 'package:openstrap_protocol/openstrap_protocol.dart' as proto;
 import 'package:openstrap_analytics/onehz.dart' as ana;
 
@@ -719,6 +720,50 @@ class LocalRepositoryImpl extends LocalRepository {
       b.month,
       b.day,
     ).difference(DateTime.utc(a.year, a.month, a.day)).inDays;
+  }
+
+  @override
+  Future<List<double>> strainByNow({DateTime? now}) async {
+    final today = _todayLocalLabel();
+    // Today's own strain only covers what the band has handed over so far, so
+    // the other days are cut at that minute too, not at the clock.
+    final curve = (_sub(await _bundle(today), 'series')?['strain_curve']
+            as List?) ??
+        const [];
+    final upTo = curve.isEmpty
+        ? (now ?? DateTime.now())
+        : DateTime.fromMillisecondsSinceEpoch(
+            ((curve.last as Map)['t'] as num).toInt() * 1000,
+          );
+    final minute = upTo.hour * 60 + upTo.minute;
+    return [
+      for (final day in await LocalDb.seriesBefore('strain_curve', today, 14))
+        ?strainAtMinute(day, minute),
+    ];
+  }
+
+  @override
+  Future<Map<String, dynamic>> getStillStress() async {
+    final today = _todayLocalLabel();
+    final now = _sub(await _bundle(today), 'series')?['still_hr'];
+    return stillStress(
+      [
+        for (final p in now is List ? now : const [])
+          if (p is Map && p['t'] is num && p['v'] is num)
+            {'t': p['t'] as num, 'v': p['v'] as num},
+      ],
+      [
+        for (final day in await LocalDb.seriesBefore(
+          'still_hr',
+          today,
+          kStressDays,
+        ))
+          [
+            for (final p in day)
+              if (p['v'] is num) p['v'] as num,
+          ],
+      ],
+    );
   }
 
   @override
@@ -4310,6 +4355,31 @@ class _ObservedCeiling {
         'session_type': ?sessionType,
         'held_seconds': ?heldSeconds,
       };
+}
+
+/// What a day's strain curve read at [minute] of its local day, or null when
+/// the band recorded nothing in the half hour before that.
+double? strainAtMinute(List<Map<String, dynamic>> curve, int minute) {
+  double? v;
+  int? at, date;
+  if (curve.isNotEmpty && curve.last['t'] is num) {
+    date = DateTime.fromMillisecondsSinceEpoch(
+      (curve.last['t'] as num).toInt() * 1000,
+    ).day;
+  }
+  for (final p in curve) {
+    if (p['t'] is! num || p['v'] is! num) continue;
+    final d = DateTime.fromMillisecondsSinceEpoch(
+      (p['t'] as num).toInt() * 1000,
+    );
+    // A day recorded in another time zone can begin late the evening before.
+    if (d.day != date) continue;
+    final m = d.hour * 60 + d.minute;
+    if (m > minute) break;
+    at = m;
+    v = (p['v'] as num).toDouble();
+  }
+  return at != null && minute - at <= 30 ? v : null;
 }
 
 /// The /today `coach` block, bridging the cross-day strain target onto the

@@ -61,6 +61,16 @@ class _PicoDetailState extends State<PicoDetail>
           fact('Sleep', metric(PicoMetric.sleep));
         case PicoMetric.strain:
           fact(
+            'Target today',
+            d.targetLo == null || d.targetHi == null
+                ? null
+                : '${d.targetLo!.round()} to ${d.targetHi!.round()}%',
+          );
+          fact(
+            'Usual by now',
+            d.usualStrainNow == null ? null : '${d.usualStrainNow!.round()}%',
+          );
+          fact(
             'Highest heart rate',
             got.isEmpty
                 ? null
@@ -94,6 +104,14 @@ class _PicoDetailState extends State<PicoDetail>
                 : '${got.map((x) => x.hi).reduce(math.max).round()} bpm',
           );
         case PicoMetric.sleep:
+          fact(
+            'You need',
+            d.needMin == null ? null : '${hoursMin(d.needMin!)} h',
+          );
+          fact(
+            'Sleep debt',
+            d.debtMin == null ? null : hoursMinWords(d.debtMin!),
+          );
           fact(
             'In bed',
             d.inBedMin == null ? null : hoursMinWords(d.inBedMin!),
@@ -136,9 +154,13 @@ class _PicoDetailState extends State<PicoDetail>
     final info = switch (m) {
       PicoMetric.recovery =>
         'Bevel works out its own recovery from your HRV, heart rate and sleep.',
-      PicoMetric.strain => 'Bevel works out its own strain.',
+      PicoMetric.strain =>
+        d?.targetLo == null
+            ? 'Bevel works out its own strain.'
+            : 'The target follows this morning’s recovery. Bevel works out its own strain.',
       PicoMetric.sleep =>
-        'Stages come from your wrist and can differ from your Apple Watch.',
+        'Stages come from your wrist and can differ from your Apple Watch.'
+            '${d?.needMin == null ? '' : ' What you need is worked out from your own nights when nothing cut them short, plus sleep debt and today’s strain.'}',
       PicoMetric.skinTemp =>
         'This is wrist skin temperature. It can’t tell you whether you have a fever.',
       _ => '',

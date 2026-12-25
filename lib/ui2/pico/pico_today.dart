@@ -9,6 +9,8 @@ import '../screens/home_screen.dart';
 import '../theme.dart';
 import 'pico_data.dart';
 import 'pico_detail.dart';
+import 'pico_health.dart';
+import 'pico_feature_screens.dart';
 import 'pico_load.dart';
 import 'pico_parts.dart';
 
@@ -98,7 +100,12 @@ class _PicoTodayState extends State<PicoToday>
                     else
                       CustomPaint(
                         size: Size.square(size),
-                        painter: _Ring(fraction, m.glow.hi),
+                        painter: _Ring(
+                          fraction,
+                          m.glow.hi,
+                          m == PicoMetric.strain ? d.targetLo : null,
+                          m == PicoMetric.strain ? d.targetHi : null,
+                        ),
                       ),
                     Padding(
                       padding: const EdgeInsets.all(10),
@@ -173,6 +180,29 @@ class _PicoTodayState extends State<PicoToday>
     }
 
     final line = d == null ? null : todayLine(d);
+    final health = d == null ? const <HealthCheckItem>[] : healthCheck(d);
+    Widget half(String title, String big, String small, VoidCallback onTap) =>
+        Expanded(
+          child: PicoCard(
+            pad: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            onTap: onTap,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: picoSmall()),
+                const SizedBox(height: 4),
+                Text(
+                  big,
+                  style: Glow.type(
+                    double.tryParse(big) == null ? 17 : 32,
+                    FontWeight.w800,
+                  ),
+                ),
+                if (small.isNotEmpty) Text(small, style: picoSmall()),
+              ],
+            ),
+          ),
+        );
     final lastRecord = app?.lastRecordAt;
     final recordText = lastRecord == null
         ? ''
@@ -241,6 +271,33 @@ class _PicoTodayState extends State<PicoToday>
               ),
             ),
             const SizedBox(height: 12),
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  half(
+                    'Health check',
+                    healthSummary(health),
+                    [
+                      for (final item in health)
+                        if (item.state == HealthCheckState.unusual)
+                          healthDirection(item),
+                    ].join('. '),
+                    () => go(c, PicoHealthCheck(data: d)),
+                  ),
+                  const SizedBox(width: 12),
+                  half(
+                    'Stress',
+                    d.stress.score?.toString() ?? 'No data',
+                    stressLine(d.stress) == 'No data'
+                        ? ''
+                        : stressLine(d.stress),
+                    () => go(c, PicoStressDetail(data: d)),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
             PicoCard(
               glow: d.value(PicoMetric.sleep) == null ? null : Glow.sleep,
               onTap: () => open(PicoMetric.sleep),
@@ -285,6 +342,38 @@ class _PicoTodayState extends State<PicoToday>
             ),
             const SizedBox(height: 12),
             PicoCard(
+              glow: d.needMin == null ? null : Glow.sleep,
+              onTap: () => open(PicoMetric.sleep),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const PicoCardHead('Tonight', ''),
+                  PicoNumber(
+                    d.needMin == null ? 'No data' : hoursMin(d.needMin!),
+                    'h',
+                    size: 44,
+                  ),
+                  if (d.needMin == null)
+                    Text('Needs a few more nights', style: picoSmall())
+                  else ...[
+                    if (d.bedtimeMin != null)
+                      Text(
+                        'In bed by ${((d.bedtimeMin!.round() ~/ 60) % 24).toString().padLeft(2, '0')}:${(d.bedtimeMin!.round() % 60).toString().padLeft(2, '0')}',
+                        style: picoSmall(),
+                      ),
+                    if (d.debtMin != null)
+                      Text(
+                        d.debtMin! >= 10
+                            ? 'Sleep debt ${d.debtMin!.round()} min'
+                            : 'No sleep debt',
+                        style: picoSmall(),
+                      ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            PicoCard(
               glow: d.value(PicoMetric.strain) == null ? null : Glow.strain,
               onTap: () => open(PicoMetric.strain),
               child: Row(
@@ -294,7 +383,11 @@ class _PicoTodayState extends State<PicoToday>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text('Strain', style: picoLabel()),
-                        Text('So far today', style: picoSmall()),
+                        if (d.targetLo != null && d.targetHi != null)
+                          Text(
+                            'Target ${d.targetLo!.round()} to ${d.targetHi!.round()}%',
+                            style: picoSmall(),
+                          ),
                         PicoNumber(
                           show(PicoMetric.strain, d.value(PicoMetric.strain)),
                           '%',
@@ -359,7 +452,8 @@ class _PicoTodayState extends State<PicoToday>
 class _Ring extends CustomPainter {
   final double fraction;
   final Color color;
-  const _Ring(this.fraction, this.color);
+  final double? targetLo, targetHi;
+  const _Ring(this.fraction, this.color, this.targetLo, this.targetHi);
   @override
   void paint(Canvas canvas, Size size) {
     final rect = (Offset.zero & size).deflate(5);
@@ -368,6 +462,18 @@ class _Ring extends CustomPainter {
       ..strokeWidth = 7
       ..strokeCap = StrokeCap.round;
     canvas.drawArc(rect, 0, math.pi * 2, false, pen..color = Glow.line);
+    if (targetLo != null && targetHi != null && targetHi! >= targetLo!) {
+      canvas.drawArc(
+        (Offset.zero & size).deflate(1),
+        -math.pi / 2 + math.pi * 2 * targetLo! / 100,
+        math.pi * 2 * (targetHi! - targetLo!) / 100,
+        false,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2
+          ..color = color,
+      );
+    }
     if (fraction > 0) {
       canvas.drawArc(
         rect,
@@ -381,5 +487,8 @@ class _Ring extends CustomPainter {
 
   @override
   bool shouldRepaint(_Ring old) =>
-      fraction != old.fraction || color != old.color;
+      fraction != old.fraction ||
+      color != old.color ||
+      targetLo != old.targetLo ||
+      targetHi != old.targetHi;
 }

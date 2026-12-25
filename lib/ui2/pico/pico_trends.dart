@@ -4,6 +4,8 @@ import '../screens/home_screen.dart';
 import '../theme.dart';
 import 'pico_data.dart';
 import 'pico_detail.dart';
+import 'pico_week.dart';
+import 'pico_feature_screens.dart';
 import 'pico_load.dart';
 import 'pico_parts.dart';
 
@@ -61,7 +63,18 @@ class _PicoTrendsState extends State<PicoTrends>
           else if (failed || d == null) ...[
             Text("Your saved data couldn't be read.", style: picoBody()),
             PicoButton('Try again', onTap: loadPico),
-          ] else
+          ] else ...[
+            PicoCard(
+              onTap: () => go(c, PicoWeek(data: d)),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const PicoCardHead('This week', ''),
+                  Text(weekRange(d.day), style: picoSmall()),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
             for (
               var i = 0;
               i < PicoMetric.values.length;
@@ -81,6 +94,7 @@ class _PicoTrendsState extends State<PicoTrends>
               ),
               const SizedBox(height: 12),
             ],
+          ],
         ],
       ),
     );

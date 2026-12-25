@@ -42,6 +42,21 @@ typedef DayValue = ({String day, double v});
 typedef StageSpan = ({int start, int end, String stage});
 typedef HrPoint = ({int t, double v});
 
+class PicoStress {
+  final int? score;
+  final int daysHave, daysNeed, stillMin;
+  final List<HrPoint> points;
+  final bool hasStillMin;
+  const PicoStress({
+    this.score,
+    this.daysHave = 0,
+    this.daysNeed = 0,
+    this.stillMin = 0,
+    this.points = const [],
+    this.hasStillMin = false,
+  });
+}
+
 class PicoData {
   /// The local day everything here is about, 'YYYY-MM-DD'.
   final String day;
@@ -50,6 +65,14 @@ class PicoData {
   final double? skinDelta, skinC;
   final int? onset, wake, inBedMin, awakeMin, remMin, lightMin, deepMin;
   final double? efficiency, resp;
+  final double? needMin,
+      bedtimeMin,
+      debtMin,
+      targetLo,
+      targetHi,
+      usualStrainNow;
+  final List<DayValue> respSeries;
+  final PicoStress stress;
   final List<StageSpan> stages;
   final List<HrPoint> hrToday;
 
@@ -82,6 +105,14 @@ class PicoData {
     this.remMin,
     this.lightMin,
     this.deepMin,
+    this.needMin,
+    this.bedtimeMin,
+    this.debtMin,
+    this.targetLo,
+    this.targetHi,
+    this.usualStrainNow,
+    this.respSeries = const [],
+    this.stress = const PicoStress(),
     this.efficiency,
     this.resp,
     this.stages = const [],
@@ -212,12 +243,72 @@ class PicoData {
             ),
       ];
     }
+    final insights = await repo.getInsights();
+    Object? field(Object? map, String key) => map is Map ? map[key] : null;
+    Object? envelope(Object? map) => field(map, 'value');
+    final coach = field(insights, 'sleep_coach');
+    final need = field(envelope(field(coach, 'need')), 'need_sec');
+    final bedtime = field(
+      envelope(field(coach, 'bedtime')),
+      'bedtime_min_of_day',
+    );
+    final debt = field(envelope(field(insights, 'sleep_debt')), 'debt_hours');
+    final target = field(field(today, 'coach'), 'strain_target');
+    final lo = field(target, 'low'), hi = field(target, 'high');
+    final earlier = (await repo.strainByNow()).where((v) => v.isFinite).toList()
+      ..sort();
+    final middle = earlier.length ~/ 2;
+    final median = earlier.length < 5
+        ? null
+        : earlier.length.isOdd
+        ? earlier[middle]
+        : (earlier[middle - 1] + earlier[middle]) / 2;
+    final stressMap = await repo.getStillStress();
+    final respChart = await repo.getChart('resp_rate');
     final wake = i('wake_ts');
     final resp = s['resp'];
     final sent = await HealthExporter.sentAt(day);
     final stages = stageSpans(s['hypnogram']);
     return PicoData(
       day: day,
+      needMin: need is num ? need.toDouble() / 60 : null,
+      bedtimeMin: bedtime is num ? bedtime.toDouble() : null,
+      debtMin: debt is num
+          ? (debt.toDouble() * 60).clamp(0, double.infinity).toDouble()
+          : null,
+      targetLo: lo is num ? strainPercent(lo) : null,
+      targetHi: hi is num ? strainPercent(hi) : null,
+      usualStrainNow: median == null ? null : strainPercent(median),
+      respSeries: [
+        for (final p
+            in (respChart['points'] is List
+                ? respChart['points'] as List
+                : const []))
+          if (p is Map && p['v'] is num && p['t'] is num)
+            (
+              day: dayLabelOf(
+                DateTime.fromMillisecondsSinceEpoch(
+                  (p['t'] as num).toInt() * 1000,
+                ),
+              ),
+              v: (p['v'] as num).toDouble(),
+            ),
+      ],
+      stress: PicoStress(
+        score: (stressMap['score'] as num?)?.toInt(),
+        daysHave: (stressMap['days_have'] as num?)?.toInt() ?? 0,
+        daysNeed: (stressMap['days_need'] as num?)?.toInt() ?? 0,
+        stillMin: (stressMap['still_min'] as num?)?.toInt() ?? 0,
+        hasStillMin: stressMap['still_min'] is num,
+        points: List.unmodifiable([
+          for (final p
+              in (stressMap['points'] is List
+                  ? stressMap['points'] as List
+                  : const []))
+            if (p is Map && p['t'] is num && p['v'] is num)
+              (t: (p['t'] as num).toInt(), v: (p['v'] as num).toDouble()),
+        ]),
+      ),
       recovery: night(sub('daily', 'readiness')),
       sleepMin: sleepMin,
       hrv: hrvBlock is Map
@@ -424,6 +515,11 @@ String verdict(PicoMetric m, PicoData d) {
         : '';
   }
   if (m == PicoMetric.strain) {
+    if (d.usualStrainNow != null) {
+      final diff = v - d.usualStrainNow!;
+      if (diff.abs() <= 5) return 'About your usual by now';
+      return '${diff.abs().round()} points ${diff > 0 ? 'above' : 'below'} your usual by now';
+    }
     // Strain only grows through the day, so a part of today can already be
     // more than all of yesterday but can never fairly be called lighter.
     final y = d.yesterdayStrain;

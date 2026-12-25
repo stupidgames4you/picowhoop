@@ -7387,6 +7387,32 @@ class LocalDb {
     return [for (final r in rows) _withDate(r)];
   }
 
+  /// One stored curve for each of the [limit] days before [day], oldest first,
+  /// without pulling the rest of those days' bundles into Dart.
+  static Future<List<List<Map<String, dynamic>>>> seriesBefore(
+    String series,
+    String day,
+    int limit,
+  ) async {
+    final db = await instance;
+    final rows = await db.rawQuery(
+      "SELECT json_extract(r.payload_json, '\$.series.' || ?) AS c "
+      'FROM day_result r $_servedDayJoin '
+      'WHERE r.day_id < ? AND json_valid(r.payload_json) '
+      'ORDER BY r.day_id DESC LIMIT ?',
+      [series, day, limit],
+    );
+    return [
+      for (final r in rows.reversed)
+        if (r['c'] case final String c)
+          [
+            for (final p
+                in SeriesCodec.decodeCurve(jsonDecode(c)) as List? ?? const [])
+              if (p is Map) p.cast<String, dynamic>(),
+          ],
+    ];
+  }
+
   /// The N most recent days at their served version — EVERY column except the
   /// two big JSON blobs. Newest day_id first.
   ///

@@ -80,6 +80,13 @@ abstract class LocalRepository {
     bool includeDetected = true,
   }) => throw UnimplementedError('re-layer: getSessions');
 
+  /// Strain by this minute of the day on recent earlier days, oldest first, on
+  /// the stored 0-21 scale. Days whose record stops before then are left out.
+  Future<List<double>> strainByNow({DateTime? now}) async => const [];
+
+  /// Today's stress (see `still_stress.dart`), or an empty map.
+  Future<Map<String, dynamic>> getStillStress() async => const {};
+
   /// Cross-day analytics rollup (illness/anomaly/load/SRI/jetlag/chronotype/
   /// sleep-debt/percentile/glass-box/BRV) — the seam the cross-day screens and
   /// notifications read. Empty map when no rollup has been computed yet.

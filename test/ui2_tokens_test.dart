@@ -202,7 +202,7 @@ void main() {
 /// drifted into.
 const _notComponents = {
   // Pico routes and their purpose-built screen parts are covered by Pico tests.
-  'PicoToday', 'PicoUpdating', 'PicoTrends', 'PicoDetail', 'PicoSync', 'PicoAppleHealth', 'PicoSettings', 'PicoAboutYou', 'PicoNumber', 'PicoCard', 'PicoCardHead', 'PicoTitle', 'LeafGauge', 'MiniBars', 'DayChart', 'HeartRangeChart', 'NightLanes', 'PicoSpark', 'PicoRow', 'PicoButton', 'PicoBack', 'RouteDots', 'PicoTick',
+  'PicoHealthCheck', 'PicoStressDetail', 'PicoWeek', 'PicoToday', 'PicoUpdating', 'PicoTrends', 'PicoDetail', 'PicoSync', 'PicoAppleHealth', 'PicoSettings', 'PicoAboutYou', 'PicoNumber', 'PicoCard', 'PicoCardHead', 'PicoTitle', 'LeafGauge', 'MiniBars', 'DayChart', 'HeartRangeChart', 'NightLanes', 'PicoSpark', 'PicoRow', 'PicoButton', 'PicoBack', 'RouteDots', 'PicoTick',
   // shell and routing
   'AppShell', 'Domain', 'GalleryScreen',
   // onboarding routes

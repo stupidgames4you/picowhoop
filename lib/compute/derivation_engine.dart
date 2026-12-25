@@ -54,6 +54,7 @@ import 'derive_prepare.dart';
 import 'onehz_pipeline.dart';
 import 'step_cadence.dart';
 import 'profile.dart';
+import 'still_stress.dart';
 import 'substrate.dart';
 
 /// Analytics/bundle version — bump to force a recompute of non-finalized days.
@@ -1646,7 +1647,11 @@ import 'substrate.dart';
 // v90 — sleep starts when the wearer settles, not when they lie down
 //      ([settledSleepStart]). The quiet minutes before are now awake time in
 //      bed, so total sleep and efficiency read a little LOWER on most nights.
-const int kAlgoVersion = 90;
+//
+// v91 — `series.still_hr`: mean heart rate of the awake five-minute stretches
+//      spent sitting still, which the stress score ranks against earlier days
+//      (still_stress.dart). No existing number changes.
+const int kAlgoVersion = 91;
 /// The sibling SHAs this version was derived against, asserted against
 /// pubspec.yaml in test/db_serve_version_and_reads_test.dart.
 ///
@@ -7783,6 +7788,7 @@ class DerivationEngine {
     );
 
     bundlePatch['daytime_hrv'] = _daytimeHrv(daySub, onset, offset);
+    seriesPatch['still_hr'] = stillHeart(daySub, onset, offset);
     seriesPatch['hrv_day'] = dayHrvCurve(daySub);
     seriesPatch['resp_day'] = dayRespCurve(daySub);
     seriesPatch['skin_temp_day'] = _daySkinTempCurve(daySub);
