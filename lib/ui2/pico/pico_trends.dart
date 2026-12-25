@@ -29,7 +29,11 @@ class _PicoTrendsState extends State<PicoTrends>
     final d = data;
     Widget card(PicoMetric m) => PicoCard(
       glow: m.glow,
-      label: '${m.title}, ${show(m, d!.value(m))} ${m.unit}, ${verdict(m, d)}',
+      label: [
+        m.title,
+        '${show(m, d!.value(m))}${d.value(m) == null ? '' : ' ${m.unit}'}',
+        if (verdict(m, d).isNotEmpty) verdict(m, d),
+      ].join(', '),
       onTap: () => go(c, PicoDetail(m, data: widget.data)),
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 154),
@@ -40,7 +44,8 @@ class _PicoTrendsState extends State<PicoTrends>
             Text(m.title, style: Glow.type(15, FontWeight.w700)),
             PicoNumber(show(m, d.value(m)), m.unit, size: 36),
             PicoSpark(d.lastDays(m, 14), m.glow.hi),
-            Text(verdict(m, d), style: picoSmall()),
+            if (verdict(m, d).isNotEmpty)
+              Text(verdict(m, d), style: picoSmall()),
           ],
         ),
       ),

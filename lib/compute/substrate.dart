@@ -19,6 +19,7 @@ import 'package:openstrap_protocol/openstrap_protocol.dart' as proto;
 
 import '../ble/whoop4_skin_temp.dart';
 import '../data/day_label.dart';
+import 'sleep_onset.dart';
 
 /// Minimum fraction of a nocturnal search window that must carry a REAL
 /// gravity vector before accel-led (van Hees) sleep detection is trusted.
@@ -959,6 +960,13 @@ class PhysioDay {
 /// cannot drift apart again.
 const int kNocturnalSearchLookbackSec = 12 * 3600;
 
+/// How close to local midnight a detected wake has to be before it is checked
+/// against the data after midnight — see the cut-night check in [calendarDays].
+const int kMidnightCutMarginSec = 45 * 60;
+
+/// How far past local midnight that check looks: to the next local noon.
+const int kPastMidnightSearchSec = 12 * 3600;
+
 /// A user-asserted sleep window for one day — manual entry (Approach 1) or a
 /// confirmation of the HR-led fallback (Approach 2). Passed into [calendarDays]
 /// so it overrides auto detection for the matching [dayId].
@@ -1079,42 +1087,40 @@ List<PhysioDay> calendarDays(
       // Daytime HR baseline = valid HR before the nocturnal search window.
       final base = <double>[for (var i = 0; i < loS; i++) if (hr[i] > 0) hr[i]];
       final hrBaseline = base.length >= 60 ? base : null;
-      final accelSlice = accel.sublist(loS, hiS);
-      final hrSlice = hr.sublist(loS, hiS);
-      // RR beats within the search slice (absolute ms) for RMSSD-based staging.
-      final s0 = sub.tsSec[loS.clamp(0, sub.length - 1)] * 1000;
-      final s1 = sub.tsSec[(hiS - 1).clamp(0, sub.length - 1)] * 1000;
-      final rrMsSeg = <double>[];
-      final rrTsSeg = <double>[];
-      for (var k = 0; k < sub.rrMs.length; k++) {
-        final t = sub.rrTsMs[k];
-        if (t >= s0 && t <= s1) {
-          rrMsSeg.add(sub.rrMs[k]);
-          rrTsSeg.add(t);
+      // The inputs of one detection pass over [loS, hi).
+      ({
+        List<ana.AccelSample> accel,
+        List<double> hr,
+        List<double> rrMs,
+        List<double> rrTsMs,
+      }) inputs(int hi) {
+        final accelSlice = accel.sublist(loS, hi);
+        final hrSlice = hr.sublist(loS, hi);
+        // RR beats within the search slice (absolute ms) for RMSSD-based staging.
+        final s0 = sub.tsSec[loS.clamp(0, sub.length - 1)] * 1000;
+        final s1 = sub.tsSec[(hi - 1).clamp(0, sub.length - 1)] * 1000;
+        final rrMsSeg = <double>[];
+        final rrTsSeg = <double>[];
+        for (var k = 0; k < sub.rrMs.length; k++) {
+          final t = sub.rrTsMs[k];
+          if (t >= s0 && t <= s1) {
+            rrMsSeg.add(sub.rrMs[k]);
+            rrTsSeg.add(t);
+          }
         }
-      }
-
-      ana.SleepSegmentation s;
-      String src;
-      if (ov != null && ov.source == 'rejected') {
-        // The user's word again, the other direction: this was NOT sleep at
-        // all. Skip detection/staging entirely rather than force a window —
-        // the day derives with no main sleep, same as the already-shipped
-        // rejected-nap path (`sleep_nap` source='rejected').
-        s = ana.SleepSegmentation.absent;
-        src = 'rejected';
-      } else if (ov != null) {
-        // The user's word — force the window, skip detection entirely.
-        s = ana.segmentSleep(
-          accelSlice,
-          hrSlice,
-          hrBaseline: hrBaseline,
+        return (
+          accel: accelSlice,
+          hr: hrSlice,
           rrMs: rrMsSeg,
           rrTsMs: rrTsSeg,
-          forcedWindow: (onsetSec: ov.onsetSec, offsetSec: ov.offsetSec),
         );
-        src = ov.source; // 'manual' | 'confirmed'
-      } else {
+      }
+
+      (ana.SleepSegmentation, String) detect(int hi) {
+        final (accel: accelSlice, hr: hrSlice, rrMs: rrMsSeg, rrTsMs: rrTsSeg) =
+            inputs(hi);
+        ana.SleepSegmentation s;
+        String src;
         // Accel-led detection is only meaningful if we actually HAVE accel.
         // Absent gravity is stored as exact (0,0,0) (see `accelPresentAt`) and
         // van Hees scores a run of it as perfect immobility, so a night whose
@@ -1126,7 +1132,7 @@ List<PhysioDay> calendarDays(
         // it reads as immobile) nor omitting the seconds (no gap awareness)
         // reaches it. The only honest move at this layer is not to let it
         // anchor the window in the first place.
-        final accelCoverage = sub.accelPresentFraction(loS, hiS);
+        final accelCoverage = sub.accelPresentFraction(loS, hi);
         if (accelCoverage >= kMinAccelCoverageForVanHees) {
           s = ana.segmentSleep(
             accelSlice,
@@ -1147,7 +1153,7 @@ List<PhysioDay> calendarDays(
           // Approach 2: accel-led detection found nothing → HR-led fallback.
           // Propose the longest sustained nocturnal HR dip, then STAGE it via the
           // forced-window path. Marked low-confidence for a "is this right?" prompt.
-          final tsSlice = [for (var i = loS; i < hiS; i++) sub.tsSec[i]];
+          final tsSlice = [for (var i = loS; i < hi; i++) sub.tsSec[i]];
           final cand =
               ana.hrLedSleepWindow(hrSlice, tsSlice, hrBaseline: hrBaseline);
           if (cand != null) {
@@ -1166,6 +1172,83 @@ List<PhysioDay> calendarDays(
             }
           }
         }
+        return (s, src);
+      }
+
+      ana.SleepSegmentation s;
+      String src;
+      if (ov != null && ov.source == 'rejected') {
+        // The user's word again, the other direction: this was NOT sleep at
+        // all. Skip detection/staging entirely rather than force a window —
+        // the day derives with no main sleep, same as the already-shipped
+        // rejected-nap path (`sleep_nap` source='rejected').
+        s = ana.SleepSegmentation.absent;
+        src = 'rejected';
+      } else if (ov != null) {
+        // The user's word — force the window, skip detection entirely.
+        final (accel: accelSlice, hr: hrSlice, rrMs: rrMsSeg, rrTsMs: rrTsSeg) =
+            inputs(hiS);
+        s = ana.segmentSleep(
+          accelSlice,
+          hrSlice,
+          hrBaseline: hrBaseline,
+          rrMs: rrMsSeg,
+          rrTsMs: rrTsSeg,
+          forcedWindow: (onsetSec: ov.onsetSec, offsetSec: ov.offsetSec),
+        );
+        src = ov.source; // 'manual' | 'confirmed'
+      } else {
+        (s, src) = detect(hiS);
+        // MIDNIGHT IS NOT A WAKE-UP. The search stops at this day's local
+        // midnight, so a sleep still going then comes back "ending" at 23:59
+        // (or a little earlier, where the detector trims its edge) and was
+        // credited here AND, whole, to the next day: one night, two days of
+        // resting HR, HRV and recovery. Look past midnight; if the same sleep
+        // goes on into tomorrow it is tomorrow's, and this day keeps only what
+        // ended before it began.
+        final cut = s.present ? s.window : null;
+        if (cut?.offsetMs != null &&
+            dataEnd > dayEnd &&
+            cut!.offsetMs! ~/ 1000 >= dayEnd - kMidnightCutMarginSec) {
+          final whole = detect(
+            _lowerBound(sub.tsSec, dayEnd + kPastMidnightSearchSec),
+          ).$1;
+          final w = whole.present ? whole.window : null;
+          if (w?.offsetMs != null &&
+              w!.offsetMs! ~/ 1000 >= dayEnd &&
+              w.onsetIdx < cut.offsetIdx) {
+            final int before =
+                loS + math.min<int>(w.onsetIdx, cut.onsetIdx);
+            if (before - loS >= 600) {
+              (s, src) = detect(before);
+              // Found right up against the new cut, it is the front of that same
+              // night (or its quiet run-up), not a sleep that ended today.
+              if (s.present &&
+                  s.window!.offsetMs! ~/ 1000 >=
+                      sub.tsSec[before - 1] - kMidnightCutMarginSec) {
+                s = ana.SleepSegmentation.absent;
+              }
+            } else {
+              s = ana.SleepSegmentation.absent;
+            }
+          }
+        }
+      }
+
+      // Only a window the detector found from movement. The user's own window is
+      // their word, and the HR-led fallback has no movement to judge by.
+      if (src == 'auto' && s.present && s.window?.onsetMs != null) {
+        final asleepFrom = settledSleepStart(
+          tsSec: sub.tsSec,
+          hr: sub.hr,
+          ax: sub.ax,
+          ay: sub.ay,
+          az: sub.az,
+          accelPresentAt: sub.accelPresentAt,
+          startSec: s.window!.onsetMs! ~/ 1000,
+          endSec: s.window!.offsetMs! ~/ 1000,
+        );
+        if (asleepFrom != null) s = awakeUntil(s, asleepFrom);
       }
 
       if (s.present && s.window != null) {

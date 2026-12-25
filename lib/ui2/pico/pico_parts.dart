@@ -1,6 +1,7 @@
 // The drawn parts the front tabs share: gradient cards, the leaf, the charts.
 
 import 'dart:math' as math;
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -55,14 +56,18 @@ class PicoNumber extends StatelessWidget {
           TextSpan(
             text: value,
             style: Glow.type(
-              size,
+              value == 'No data' ? math.min(size, 18.0) : size,
               _w8,
               height: 1.05,
-              spacing: size >= 80 ? -4 : -size / 30,
+              spacing: value == 'No data'
+                  ? 0
+                  : size >= 80
+                  ? -4
+                  : -size / 30,
             ),
           ),
           // A missing value has no unit.
-          if (unit.isNotEmpty && value != '–')
+          if (unit.isNotEmpty && value != 'No data')
             TextSpan(
               text: unit == '%' ? unit : ' $unit',
               style: Glow.type(
@@ -139,8 +144,14 @@ class PicoCardHead extends StatelessWidget {
 /// The big title of a tab, with the way into everything else on the right.
 class PicoTitle extends StatelessWidget {
   final String title, sub;
-  final bool showAction;
-  const PicoTitle(this.title, this.sub, {super.key, this.showAction = true});
+  final bool showAction, updating;
+  const PicoTitle(
+    this.title,
+    this.sub, {
+    super.key,
+    this.showAction = true,
+    this.updating = false,
+  });
 
   @override
   Widget build(BuildContext c) => Padding(
@@ -156,6 +167,7 @@ class PicoTitle extends StatelessWidget {
             ],
           ),
         ),
+        if (showAction) PicoUpdating(active: updating),
         if (showAction)
           Pressable(
             semanticLabel: 'Settings',
@@ -174,6 +186,94 @@ class PicoTitle extends StatelessWidget {
           ),
       ],
     ),
+  );
+}
+
+class PicoUpdating extends StatefulWidget {
+  final bool active;
+  const PicoUpdating({super.key, required this.active});
+  @override
+  State<PicoUpdating> createState() => _PicoUpdatingState();
+}
+
+class _PicoUpdatingState extends State<PicoUpdating>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController controller;
+  Timer? timer;
+  bool visible = false;
+
+  @override
+  void initState() {
+    super.initState();
+    controller = AnimationController(vsync: this, duration: Motion.updatingTurn)
+      ..addStatusListener((status) {
+        if (status == AnimationStatus.completed &&
+            visible &&
+            Motion.enabled(context)) {
+          controller.forward(from: 0);
+        }
+      });
+    visible = widget.active;
+  }
+
+  void syncAnimation() {
+    if (visible && Motion.enabled(context)) {
+      if (!controller.isAnimating) controller.forward(from: 0);
+    } else {
+      controller.stop();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(PicoUpdating oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active) {
+      timer?.cancel();
+      visible = true;
+      syncAnimation();
+    } else if (oldWidget.active) {
+      timer?.cancel();
+      timer = Timer(Motion.updatingHold, () {
+        if (!mounted) return;
+        setState(() {
+          visible = false;
+        });
+        syncAnimation();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    timer?.cancel();
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: 36,
+    child: visible
+        ? Semantics(
+            label: 'Updating',
+            child: ExcludeSemantics(
+              child: RotationTransition(
+                turns: controller,
+                child: const Icon(
+                  LucideIcons.refreshCw,
+                  size: 19,
+                  color: Glow.mut,
+                ),
+              ),
+            ),
+          )
+        : null,
   );
 }
 
@@ -360,7 +460,7 @@ class _DayChartState extends State<DayChart> {
     }
 
     String said(int i) => days[i] == null
-        ? 'Not measured'
+        ? 'No data'
         : '${show(m, days[i]!.v)} ${m.unit}'.replaceAll(' %', '%');
     final sel = (_n - 1 - _back).clamp(0, _n - 1);
     Widget seg(String s, int n) => Pressable(

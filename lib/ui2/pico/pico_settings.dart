@@ -1,3 +1,4 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -5,6 +6,8 @@ import '../../health/health_export.dart' show HealthLinkState;
 import '../../notify/notification_prefs.dart';
 import '../../state/app_state.dart';
 import '../grammar.dart';
+import '../onboarding/welcome.dart'
+    show PassphraseCancelled, askBackupPassphrase, runImport;
 import '../profile/data.dart' show exportDatabaseCopy;
 import '../profile/settings.dart' show backToRoot;
 import '../screens/home_screen.dart' show go, watchAppOf;
@@ -87,6 +90,76 @@ class _PicoSettingsState extends State<PicoSettings> {
       if (mounted) setState(() => _note = 'Could not save a copy. Try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// Bring a saved copy back. It merges: a reading in the copy replaces the one
+  /// saved here for the same moment, so ask first when there is anything here.
+  Future<void> _restore() async {
+    final app = _app;
+    if (_busy || app == null) return;
+    if (app.lastRecordAt != null || (await app.dataHistoryDays()).isNotEmpty) {
+      if (!mounted) return;
+      final sure = await showModalBottomSheet<bool>(
+        context: context,
+        backgroundColor: Glow.card,
+        isScrollControlled: true,
+        builder: (c) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('Restore a copy?', style: picoHead()),
+                const SizedBox(height: 8),
+                Text(
+                  'Where the copy and this iPhone both have a reading, the copy replaces it. Everything else here stays.',
+                  style: picoBody(Glow.mut),
+                ),
+                const SizedBox(height: 22),
+                PicoButton(
+                  'Choose a copy',
+                  onTap: () => Navigator.pop(c, true),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(c, false),
+                  child: Text('Cancel', style: picoLabel(Glow.ink)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      if (sure != true) return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = true;
+      _note = null;
+    });
+    String? note;
+    try {
+      final picked = await FilePicker.platform.pickFiles();
+      final path = picked?.files.single.path;
+      if (path == null || !mounted) return;
+      final r = await runImport(app, [
+        path,
+      ], askPassphrase: () => askBackupPassphrase(context));
+      note = r.readError != null || r.nothingLanded
+          ? 'Nothing was restored. Choose a copy saved from PicoWhoop.'
+          : 'Restored ${r.days} ${r.days == 1 ? 'day' : 'days'}.';
+    } on PassphraseCancelled {
+      note = null;
+    } catch (_) {
+      note = 'Could not restore that copy. Your data here is unchanged.';
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _note = note;
+        });
+      }
     }
   }
 
@@ -232,8 +305,14 @@ class _PicoSettingsState extends State<PicoSettings> {
             group([
               PicoRow(
                 'Save a copy of my data',
-                sub: _busy ? 'Preparing copy...' : 'Share a complete copy',
+                sub: _busy ? 'Working on it...' : 'Share a complete copy',
                 onTap: _busy ? null : _export,
+              ),
+              PicoRow(
+                'Restore a copy',
+                sub:
+                    'One is kept on this iPhone daily, until you delete the app',
+                onTap: _busy ? null : _restore,
               ),
               PicoRow(
                 'Delete everything',

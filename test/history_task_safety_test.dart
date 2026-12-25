@@ -11,8 +11,8 @@
 //  - a new task must not start while an abort is still in flight, and an old
 //    task's parked continuations/queued frames can neither ACK, abort nor
 //    mutate the task that replaced them;
-//  - Gen4 is untouched: its count gate stays advisory and its ACK bytes are
-//    identical.
+//  - Gen4 enforces the same count, but gives up on the count (not on the data)
+//    when two whole offloads in a row never match it.
 //
 // Everything drives the REAL receive path (FrameRoutePolicy → serialized
 // offload queue → _handleSyncMarker) over a stubbed GATT write with the real
@@ -957,31 +957,49 @@ void main() {
     });
   });
 
-  group('T10 — gen4 stays advisory and byte-identical', () {
-    test('a short gen4 burst is still ACKed with the verbatim token and '
-        'never accumulates failures', () async {
+  group('T10 — gen4 enforces the count, and cannot wedge on it', () {
+    test('a short or damaged gen4 chunk is refused, and ACKed once complete',
+        () async {
       final r = _Rig(band: BandProfile.gen4);
-      for (var i = 0; i < 4; i++) {
-        r.rx(_historyStart());
-        r.rx(_gen4V24Inner(ts: ts + i, counter: 1000 + i));
-        r.rx(_historyEnd(expected: 5, token: 0xA000 + i));
-        await pumpEventQueue();
-      }
+      r.rx(_historyStart());
+      r.rx(_gen4V24Inner(ts: ts, counter: 1000));
+      r.rx(_historyEnd(expected: 2, token: 0xA000));
+      await pumpEventQueue();
+      expect(r.successResults, isEmpty, reason: 'an ACK erases the lost one');
+      expect(r.failureResults, hasLength(1));
+      expect(r.committedTokens, [null], reason: 'what arrived is kept');
 
-      expect(r.failureResults, isEmpty,
-          reason: 'gen4 never sends the failure result — the gate is '
-              'advisory there');
-      expect(r.aborts, isEmpty);
-      expect(r.shortLines, isEmpty);
-      expect(
-        r.logs.where((l) => l.contains('ADVISORY, gen4')).length,
-        4,
-        reason: 'the mismatch is recorded for observability only',
-      );
-      expect(r.successResults, hasLength(4));
-      // Byte-identical ACK: `01` + the verbatim 8-byte token.
-      final last = r.successResults.last;
-      expect(last.body.take(9).toList(), [0x01, ..._tokenBytes(0xA003)]);
+      r.rx(_historyStart());
+      r.rx(_gen4V24Inner(ts: ts, counter: 1000));
+      r.rx(_gen4V24Inner(ts: ts + 1, counter: 1001));
+      r.rx(_historyEnd(expected: 2, token: 0xA000));
+      await pumpEventQueue();
+      expect(r.successResults.single.body.take(9).toList(),
+          [0x01, ..._tokenBytes(0xA000)]);
+    });
+
+    test('two whole offloads that never match stop the count being trusted',
+        () async {
+      final r = _Rig(band: BandProfile.gen4);
+      for (var link = 0; link < kCountGateDistrustAfter; link++) {
+        if (link > 0) r.connect();
+        r.rx(_historyStart());
+        r.rx(_gen4V24Inner(ts: ts, counter: 1000));
+        for (var i = 0; i < kBurstValidationAttemptLimit; i++) {
+          r.rx(_historyEnd(expected: 9, token: 0xA100));
+          await pumpEventQueue();
+        }
+      }
+      expect(r.aborts, hasLength(kCountGateDistrustAfter));
+      expect(r.successResults, isEmpty);
+
+      r.connect();
+      r.rx(_historyStart());
+      r.rx(_gen4V24Inner(ts: ts, counter: 1000));
+      r.rx(_historyEnd(expected: 9, token: 0xA100));
+      await pumpEventQueue();
+      expect(r.successResults, hasLength(1));
+      expect(r.logs.any((l) => l.contains('ADVISORY, gen4')), isTrue);
     });
   });
 

@@ -187,7 +187,7 @@ void main() {
     expect(kWhoopGen4.preRegistrationDelay, Duration.zero);
     expect(kWhoopGen4.postRegistrationDelay, Duration.zero);
     expect(kWhoopGen4.setClockDriftGated, isFalse); //  unconditional SET_CLOCK
-    expect(kWhoopGen4.burstCountGateEnforced, isFalse); //  advisory only
+    expect(kWhoopGen4.burstCountGateEnforced, isTrue);
     expect(kWhoopGen4.logsConsoleOutput, isFalse);
   });
 

@@ -168,16 +168,18 @@ class _PicoDetailState extends State<PicoDetail>
                   ] else ...[
                     PicoNumber(
                       m == PicoMetric.heart
-                          ? (reading?.value?.round().toString() ?? '–')
+                          ? (reading?.value?.round().toString() ?? 'No data')
                           : show(m, d.value(m)),
                       m == PicoMetric.sleep ? 'hours' : m.unit,
                       size: 88,
                       unitSize: 28,
                     ),
-                    Text(
-                      m == PicoMetric.heart ? reading!.label : verdict(m, d),
-                      style: Glow.type(18, FontWeight.w700),
-                    ),
+                    if ((m == PicoMetric.heart ? reading!.label : verdict(m, d))
+                        .isNotEmpty)
+                      Text(
+                        m == PicoMetric.heart ? reading!.label : verdict(m, d),
+                        style: Glow.type(18, FontWeight.w700),
+                      ),
                     const SizedBox(height: 24),
                     if (m == PicoMetric.heart)
                       HeartRangeChart(ranges)
@@ -233,7 +235,7 @@ class _PicoDetailState extends State<PicoDetail>
                       m == PicoMetric.strain
                           ? 'Heart rate and calories go to Apple Health'
                           : m == PicoMetric.sleep
-                          ? 'Sleep times and estimated stages go to Apple Health'
+                          ? 'Sleep and awake times go to Apple Health'
                           : infoTitle,
                       style: picoLabel(Glow.ink),
                     ),

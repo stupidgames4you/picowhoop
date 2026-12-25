@@ -65,7 +65,7 @@ class _OpenStrapAppState extends State<OpenStrapApp> with WidgetsBindingObserver
       // Chrome's selected BluetoothDevice is page-scoped. A saved id cannot
       // reconnect after a reload, so the web shell waits for its one explicit
       // chooser action instead of immediately attempting a doomed connection.
-      if (!kIsWeb && app.isPaired) app.openSession();
+      if (!kIsWeb) unawaited(_syncThenBackup(app));
     });
   }
 
@@ -80,6 +80,14 @@ class _OpenStrapAppState extends State<OpenStrapApp> with WidgetsBindingObserver
     // Keep the app in sync with the OS when the user is on "System".
     context.read<ThemeController>().updatePlatformBrightness(
         WidgetsBinding.instance.platformDispatcher.platformBrightness);
+  }
+
+  /// The backup waits for the sync: it copies the whole database, and it is
+  /// worth more with last night in it. No background schedule works on both
+  /// platforms, so opening the app is when the daily one runs.
+  Future<void> _syncThenBackup(AppState app) async {
+    if (app.isPaired) await app.syncOnOpen();
+    await app.runBackupIfDue();
   }
 
   @override
@@ -106,11 +114,6 @@ class _OpenStrapAppState extends State<OpenStrapApp> with WidgetsBindingObserver
       // already-running process (openAppWhenRun doesn't guarantee a fresh
       // launch) — the constructor-time check alone would miss that case.
       unawaited(app.checkPendingSiriRoute());
-      // Backups run on foreground, when due — there is no background scheduler
-      // that works on both platforms, and a schedule that claims "daily" while
-      // delivering whenever the OS feels like it is worse than one that is
-      // honest about when it fires.
-      unawaited(app.runBackupIfDue());
       // Re-publish the widget snapshot. `has_data` is decided WHEN THE
       // SNAPSHOT IS WRITTEN (WidgetService.push evaluates isStale there), and
       // the widget process never runs Dart — so a snapshot written while fresh
@@ -120,7 +123,7 @@ class _OpenStrapAppState extends State<OpenStrapApp> with WidgetsBindingObserver
       // repository read) and it is what stops a week-old readiness sitting on
       // a lock screen looking current.
       unawaited(WidgetService.refresh(app.repo));
-      if (!kIsWeb && app.isPaired) app.openSession();
+      if (!kIsWeb) unawaited(_syncThenBackup(app));
     } else if (state == AppLifecycleState.paused) {
       // Backgrounded: hand the band to the iOS restore path so it can wake-and-drain
       // in the background (no-op on Android, where the foreground service holds it).

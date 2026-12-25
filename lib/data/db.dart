@@ -13,6 +13,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
@@ -39,6 +40,7 @@ import 'med_store.dart';
 import 'models.dart';
 import 'nutrition_store.dart';
 import 'observation.dart';
+import 'raw_history.dart';
 import 'series_codec.dart';
 
 /// The outcome of a database rebuild: why the old file would not open, where it
@@ -3232,6 +3234,42 @@ class LocalDb {
             if (++ops >= chunkOps) await flushChunk();
           }
         }
+        // THE ORIGINAL BYTES of the records that decoded, in this same
+        // transaction and for the same reason: the ACK that follows erases them
+        // from the band, and the decoded rows below are pruned within days.
+        final originals = <RawRecord>[];
+        for (final r in raws) {
+          if (isPackableHex(r.hex)) {
+            originals.add(r);
+          } else if (r.hex.isNotEmpty) {
+            await txn.insert('raw_archive', {
+              'device_id': deviceId,
+              'counter': r.counter,
+              'hex': r.hex,
+              'packet_type': r.packetType,
+              'rec_ts': _recTsFor(r),
+              'captured_at': r.capturedAt,
+              'reason': 'not_hex',
+            }, conflictAlgorithm: ConflictAlgorithm.ignore);
+          }
+        }
+        for (var i = 0; i < originals.length; i += kRawHistoryChunk) {
+          final part = originals.sublist(
+            i,
+            math.min(i + kRawHistoryChunk, originals.length),
+          );
+          final secs = [for (final r in part) _recTsFor(r)];
+          final packed = encodeRawHistory([for (final r in part) r.hex]);
+          await txn.insert('raw_history', {
+            'device_id': deviceId,
+            'digest': packed.digest,
+            'first_ts': secs.reduce(math.min),
+            'last_ts': secs.reduce(math.max),
+            'records': part.length,
+            'captured_at': part.first.capturedAt,
+            'data': packed.blob,
+          }, conflictAlgorithm: ConflictAlgorithm.ignore);
+        }
         for (var i = 0; i < raws.length; i++) {
           final raw = raws[i];
           final recTs = _recTsFor(raw);
@@ -5950,6 +5988,21 @@ class LocalDb {
       'CREATE INDEX IF NOT EXISTS idx_raw_archive_captured '
       'ON raw_archive(captured_at DESC)',
     );
+    // raw_history — the original bytes of every record that DID decode (see
+    // raw_history.dart). Never pruned. Additive with no backfill, so like
+    // `imported_workout` it needs no schema version of its own.
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS raw_history (
+        device_id TEXT NOT NULL DEFAULT '$kPrimaryDeviceId',
+        digest TEXT NOT NULL,
+        first_ts INTEGER NOT NULL,
+        last_ts INTEGER NOT NULL,
+        records INTEGER NOT NULL,
+        captured_at INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (device_id, digest)
+      )
+    ''');
   }
 
   /// [deviceId] is required, not defaulted — a default here is exactly how a
@@ -8245,6 +8298,7 @@ class LocalDb {
       // never lost. Keyed by `hex`, so two same-counter frames from different
       // boots both survive the merge.
       'raw_archive',
+      'raw_history',
       'band_events',
       'band_battery',
       'day_result',

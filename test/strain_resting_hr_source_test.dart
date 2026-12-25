@@ -185,4 +185,12 @@ void main() {
           greaterThanOrEqualTo(300));
     });
   });
+
+  test('an unrecorded night borrows the recent measured resting rate', () {
+    expect(restingHrForStrain(52, [60, 61, 62]), 52);
+    expect(restingHrForStrain(null, [50, 51]), isNull);
+    expect(restingHrForStrain(null, [50, 80, 51]), 51);
+    expect(restingHrForStrain(null, [90, 90, 48, 49, 50, 51, 52, 53, 54]), 51);
+    expect(restingHrForStrain(null, [48, 50, 52, 54]), 51);
+  });
 }

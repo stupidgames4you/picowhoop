@@ -11,28 +11,25 @@ import 'pico_load.dart';
 import 'pico_parts.dart';
 
 String syncHeadline(AppState? a, {PicoData? data}) {
+  if (a?.refreshing == true) return 'Updating';
   if (a == null || !a.isPaired) return 'Connect your band to sync.';
   if (a.engine.bandStatus.isFault) return a.engine.bandStatus.reason;
   switch (a.manualSyncPhase) {
     case ManualSyncPhase.connecting:
-      return 'Connecting to your band.';
     case ManualSyncPhase.downloading:
-      return 'Copying recordings from your band.';
     case ManualSyncPhase.resuming:
-      return 'Continuing your sync.';
     case ManualSyncPhase.processing:
-      return 'Working out your data.';
     case ManualSyncPhase.exporting:
-      return 'Updating Apple Health.';
+      return 'Updating';
     case ManualSyncPhase.failed:
     case ManualSyncPhase.interrupted:
       return a.lastManualSyncResult?.message ??
           'Sync did not finish. Try again.';
     case ManualSyncPhase.complete:
-      return 'Sync finished.';
+      return a.lastManualSyncResult?.healthOk == false
+          ? 'Synced, but Apple Health did not take everything. It will try again.'
+          : 'Sync finished.';
     case ManualSyncPhase.idle:
-      if (a.syncingNow) return 'Copying recordings from your band.';
-      if (a.deriving || a.derivePending) return 'Working out your data.';
       if (!a.isConnected) return 'Bring your band close to sync.';
       if (data?.hasNight == true &&
           (!a.healthSyncEnabled || data?.sentAt != null)) {
@@ -83,15 +80,13 @@ class _PicoSyncState extends State<PicoSync>
       ),
       (
         'iPhone',
-        '${a?.lastRecordAt == null ? 'No recent recording' : 'Last recording ${hhmm(a!.lastRecordAt!)}'}. ${working
-            ? 'Working out last night'
-            : failed
+        '${a?.lastRecordAt == null ? 'No recent recording' : 'Last recording ${hhmm(a!.lastRecordAt!)}'}. ${failed
             ? 'Saved data could not be read'
             : loading
             ? 'Checking saved data'
             : d?.hasNight == true
             ? 'Last night is here'
-            : 'Waiting for last night'}',
+            : 'No data from last night'}',
         !loading && !failed && d?.hasNight == true && !working,
       ),
       (
@@ -275,10 +270,10 @@ class _PicoAppleHealthState extends State<PicoAppleHealth>
               const Center(child: CircularProgressIndicator())
             else if (d != null) ...[
               PicoRow(
-                'Sleep times and estimated stages',
+                'Sleep and awake times',
                 value: status(d.sleepMin.value != null),
               ),
-              PicoRow('HRV', value: status(d.hrv.value != null)),
+              PicoRow('HRV', value: status(d.sendsHrv)),
               PicoRow('Resting heart rate', value: status(d.rhr.value != null)),
               PicoRow('Breathing rate', value: status(d.resp != null)),
               PicoRow('Heart rate', value: status(d.hrToday.isNotEmpty)),
@@ -289,6 +284,7 @@ class _PicoAppleHealthState extends State<PicoAppleHealth>
               PicoRow('Workouts', value: on ? 'After each workout' : 'Off'),
               const SizedBox(height: 24),
               Text('Stays in PicoWhoop', style: picoLabel(Glow.ink)),
+              const PicoRow('Estimated sleep stages'),
               const PicoRow('Skin temp'),
               const PicoRow('Recovery and strain'),
             ],

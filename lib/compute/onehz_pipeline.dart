@@ -400,9 +400,14 @@ Map<String, dynamic> deriveDayBundle(Map<String, dynamic> inputJson) {
   // RMSSD follows the sleep-session windowed formulation.
   final nremMask = _nremMaskAlignedToNn(d, nnTimes, sleepRrTsMs);
   final robustRmssd = nocturnalRmssd(nn, nnTimes, stageMaskPerSec: nremMask);
-  final sleepSessionRmssdMetric = sleepSessionWindowedRmssd(
+  final (dense, denseTs) = denseRrWindows(
     sleepRrMs,
     sleepRrTsMs,
+    startSec: d.sleepOnsetSec,
+  );
+  final sleepSessionRmssdMetric = sleepSessionWindowedRmssd(
+    dense,
+    denseTs,
     startSec: d.sleepOnsetSec,
     endSec: d.sleepOffsetSec,
   );
@@ -1905,6 +1910,32 @@ List<double> closeBeatGaps(
       if ((scattered[e.key] ?? 0) <= maxScatter * e.value.length) ...e.value,
   ];
   if (keep.length == rrMs.length) return (rrMs, rrTsMs);
+  return ([for (final i in keep) rrMs[i]], [for (final i in keep) rrTsMs[i]]);
+}
+
+/// The beats of the 5-minute windows that hold beats for at least [minCoverage]
+/// of their length, on the same window grid `sleepSessionWindowedRmssd` uses.
+///
+/// That estimator averages its windows equally and accepts one with a single
+/// beat-to-beat difference, so a few seconds of signal between two dropouts
+/// weighed as much as five clean minutes in the number recovery is built on.
+(List<double>, List<double>) denseRrWindows(
+  List<double> rrMs,
+  List<double> rrTsMs, {
+  required int startSec,
+  double minCoverage = 0.5,
+}) {
+  if (rrMs.length != rrTsMs.length) return (rrMs, rrTsMs);
+  int window(int i) =>
+      (((rrTsMs[i] / 1000.0).round() - startSec) / 300).floor();
+  final held = <int, double>{};
+  for (var i = 0; i < rrMs.length; i++) {
+    held.update(window(i), (v) => v + rrMs[i], ifAbsent: () => rrMs[i]);
+  }
+  final keep = [
+    for (var i = 0; i < rrMs.length; i++)
+      if (held[window(i)]! >= minCoverage * 300000) i,
+  ];
   return ([for (final i in keep) rrMs[i]], [for (final i in keep) rrTsMs[i]]);
 }
 

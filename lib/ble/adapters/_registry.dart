@@ -612,10 +612,12 @@ class BandEntry {
   /// Whether a burst's declared `expectedPacketCount` is trustworthy enough to
   /// GATE the burst, or is advisory only.
   ///
-  /// FALSE ON WHOOP 4 ON PURPOSE. The gap between expected and actual varies
-  /// run to run there with no fixed offset, so a hard gate becomes a permanent
-  /// stall — 15 validation failures, abort, terminal Stuck — on a band whose
-  /// count semantics nothing has pinned. False is also the SAFE default for a
+  /// TRUE ON WHOOP 4 since a laptop download counted the same packet types the
+  /// app does (47/48/50/53/54/55) and matched the band's number on 312 of 312
+  /// bursts. Before that the app did not count 53/54/55 or queue the others in
+  /// arrival order, which is where its "varying gap" came from. If the count
+  /// ever proves wrong on a real link the engine stops trusting it rather than
+  /// stalling — see `kCountGateDistrustAfter`. False is the SAFE default for a
   /// band nobody has measured.
   final bool burstCountGateEnforced;
 
@@ -738,7 +740,7 @@ const BandEntry kWhoopGen4 = BandEntry.framed(
   preRegistrationDelay: Duration.zero,
   postRegistrationDelay: Duration.zero,
   setClockDriftGated: false,
-  burstCountGateEnforced: false,
+  burstCountGateEnforced: true,
   logsConsoleOutput: false,
   // A gen4 sometimes advertises its name but not a matchable service UUID —
   // see `transport.dart`'s scan(). WHOOP 5 has no such fallback: its `fd4b`

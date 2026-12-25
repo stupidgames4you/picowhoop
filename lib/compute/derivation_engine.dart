@@ -1633,7 +1633,20 @@ import 'substrate.dart';
 //      `skin_temp_celsius` and `skin_temp_delta_c` give it in degrees.
 //      Readiness takes no temperature from this band until a settle band for
 //      the new field has been measured.
-const int kAlgoVersion = 88;
+//
+// v89 — strain on a day whose own night was not recorded. It used to go absent
+//      ("need_input:name=resting_hr") with a full day of heart rate sitting
+//      there: about one worn day in four on a real export. The resting rate is
+//      now borrowed from the wearer's recent measured nights
+//      ([restingHrForStrain]); the resting-HR figure itself stays absent.
+//      Also: a night still going at local midnight belongs to the next day only
+//      (it used to be scored on both), and the nightly RMSSD ignores 5-minute
+//      windows with beats for less than half of them.
+//
+// v90 — sleep starts when the wearer settles, not when they lie down
+//      ([settledSleepStart]). The quiet minutes before are now awake time in
+//      bed, so total sleep and efficiency read a little LOWER on most nights.
+const int kAlgoVersion = 90;
 /// The sibling SHAs this version was derived against, asserted against
 /// pubspec.yaml in test/db_serve_version_and_reads_test.dart.
 ///
@@ -2817,6 +2830,9 @@ class DerivationEngine {
   Future<SleepSessionCandidate> _sleepCandidateForDay(
     String dayId, {
     _PrepareStats? stats,
+    // Second look, with the data after midnight loaded too. Only asked for when
+    // the first look found a sleep running into midnight.
+    bool pastMidnight = false,
   }) async {
     // A user sleep override is the source of truth — never serve the cached auto
     // candidate, and don't cache the override result (so a later edit / clear is
@@ -2850,7 +2866,11 @@ class DerivationEngine {
         }
       }
     }
-    final range = _targetDayWindow(dayId);
+    final (rangeFrom, dayLast) = _targetDayWindow(dayId);
+    final range = (
+      rangeFrom,
+      pastMidnight ? dayLast + kPastMidnightSearchSec : dayLast,
+    );
     // OWNED ROWS ONLY, the same as every other substrate load. This window is
     // candidate-independent, so ownership CAN be resolved before the candidate
     // exists — and it has to be: staging the night off both devices' rows
@@ -2885,11 +2905,14 @@ class DerivationEngine {
     // [_kFoldedDaysKey] for why this exists and why a legacy profile that
     // lacks it is discarded rather than trusted.
     final foldedDays = SleepProfilePolicy.foldedDays(profileJson);
-    final mayFold = SleepProfilePolicy.shouldFold(
-      alreadyFolded: foldedDays,
-      dayId: dayId,
-      hasOverride: override != null,
-    );
+    // Never from the second look: it also stages the next day's night, and the
+    // fold would credit that one to this day.
+    final mayFold = !pastMidnight &&
+        SleepProfilePolicy.shouldFold(
+          alreadyFolded: foldedDays,
+          dayId: dayId,
+          hasOverride: override != null,
+        );
     // The habitual-midsleep prior needs 14 distinct days and this call carries
     // ~36 h of substrate, so without the STORED windows the prior can never
     // fire in production and every night is anchored to the 03:30 cold start.
@@ -2971,6 +2994,12 @@ class DerivationEngine {
     }, _perDayTimeout, label: 'sleep-staging $dayId');
     final candidate = SleepSessionCandidate.fromJson(
         (jsonDecode(candidateJson) as Map).cast<String, dynamic>());
+    if (override == null &&
+        !pastMidnight &&
+        candidate.present &&
+        candidate.sleepOffsetSec >= dayLast + 1 - kMidnightCutMarginSec) {
+      return _sleepCandidateForDay(dayId, stats: stats, pastMidnight: true);
+    }
     if (override == null) {
       // NEVER RE-STAGE A NIGHT SHORTER THAN THE ONE ALREADY BANKED (#242).
       //
@@ -2997,7 +3026,9 @@ class DerivationEngine {
         try {
           final prev = SleepSessionCandidate.fromJson(
               (jsonDecode(storedJson) as Map).cast<String, dynamic>());
-          if (isRicherSleep(prev, candidate)) {
+          // The second look saw MORE data, so a shorter answer from it is the
+          // cut night being handed to the day it belongs to.
+          if (!pastMidnight && isRicherSleep(prev, candidate)) {
             _log('derive $dayId: kept the banked night '
                 '(${_tstSec(prev)} s) over this pass\'s '
                 '${_tstSec(candidate)} s — less substrate, not a shorter night');
@@ -4275,8 +4306,12 @@ class DerivationEngine {
         // for the resting-HR card; feeding that into TRIMP charged a day
         // against an awake reference and published a strain the pure pipeline
         // had already refused to publish. `rhr_nocturnal` is null unless a
-        // sleep session was detected — exactly the gate readiness uses.
-        rhr: (scMap?['rhr_nocturnal'] as num?)?.toDouble(),
+        // sleep session was detected — exactly the gate readiness uses. Without
+        // one, recent measured nights stand in; daytime HR never does.
+        rhr: restingHrForStrain(
+          (scMap?['rhr_nocturnal'] as num?)?.toDouble(),
+          history.valuesBefore('rhr', day.date),
+        ),
         maxHrUsed: (bundle['max_hr_used'] as num?)?.round(),
         liveStepsReal: liveSteps.total,
         liveStepsFromStrap: liveSteps.strap,
@@ -8422,6 +8457,21 @@ Future<R> runCancellableIsolate<R>(
 /// `Isolate.run` boundary, so every field is plain data (Substrate is int/double
 /// lists; Profile is a primitive data class). DB reads that the
 /// pure compute needs are performed by the caller and passed in here.
+/// The resting rate strain is measured from: this night's, else the median of
+/// the last seven measured nights before it. On a real 26-night
+/// export this landed a median 3 bpm from the night it stood in for.
+/// Null below three nights, as everywhere else that needs a usual.
+double? restingHrForStrain(double? tonight, List<double> earlierNights) {
+  if (tonight != null) return tonight;
+  if (earlierNights.length < 3) return null;
+  final last = earlierNights.length > 7
+      ? earlierNights.sublist(earlierNights.length - 7)
+      : [...earlierNights];
+  last.sort();
+  final mid = last.length ~/ 2;
+  return last.length.isOdd ? last[mid] : (last[mid - 1] + last[mid]) / 2;
+}
+
 class _DayBlocksInput {
   final Substrate daySub;
   final Substrate napSub;
@@ -8430,8 +8480,9 @@ class _DayBlocksInput {
   final int onsetSec;
   final int offsetSec;
 
-  /// NOCTURNAL resting HR for this day (`scalars.rhr_nocturnal`) — null unless a
-  /// sleep session was detected. NOT `scalars.rhr`, which is allowed to fall
+  /// NOCTURNAL resting HR for this day (`scalars.rhr_nocturnal`), or the
+  /// median of recent nights when this one was not recorded
+  /// ([restingHrForStrain]). NOT `scalars.rhr`, which is allowed to fall
   /// back to daytime HR for the resting-HR card and is not a TRIMP reference.
   final double? rhr;
   final int? maxHrUsed;

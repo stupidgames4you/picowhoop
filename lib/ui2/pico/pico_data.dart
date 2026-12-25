@@ -59,6 +59,9 @@ class PicoData {
   /// When Apple Health accepted this day, night included. Null until it has.
   final DateTime? sentAt;
 
+  /// Last night has an HRV reading of the kind Apple Health gets.
+  final bool sendsHrv;
+
   /// Band data is saved but not fully worked out yet.
   final bool needsScoring;
 
@@ -85,6 +88,7 @@ class PicoData {
     this.hrToday = const [],
     this.series = const {},
     this.sentAt,
+    this.sendsHrv = false,
     this.needsScoring = false,
   });
 
@@ -105,6 +109,34 @@ class PicoData {
     PicoMetric.heart => rhr.value?.toDouble(),
     PicoMetric.skinTemp => skinDelta,
   };
+
+  /// The newest value before today, for a line that names its own day.
+  DayValue? lastBefore(PicoMetric m) {
+    DayValue? latest;
+    for (final p in series[m] ?? const <DayValue>[]) {
+      if (p.day.compareTo(day) < 0 &&
+          (latest == null || p.day.compareTo(latest.day) > 0)) {
+        latest = p;
+      }
+    }
+    return latest;
+  }
+
+  String? get lastNight {
+    String? latest;
+    for (final m in [
+      PicoMetric.recovery,
+      PicoMetric.sleep,
+      PicoMetric.hrv,
+      PicoMetric.heart,
+    ]) {
+      final date = lastBefore(m)?.day;
+      if (date != null && (latest == null || date.compareTo(latest) > 0)) {
+        latest = date;
+      }
+    }
+    return latest;
+  }
 
   /// The last [n] calendar days ending today; null where nothing was measured.
   List<DayValue?> lastDays(PicoMetric m, int n) {
@@ -183,6 +215,7 @@ class PicoData {
     final wake = i('wake_ts');
     final resp = s['resp'];
     final sent = await HealthExporter.sentAt(day);
+    final stages = stageSpans(s['hypnogram']);
     return PicoData(
       day: day,
       recovery: night(sub('daily', 'readiness')),
@@ -199,7 +232,7 @@ class PicoData {
       calories: metricOf(sub('daily', 'calories_total')),
       skinDelta: skinField('delta_c'),
       skinC: skinField('celsius'),
-      onset: i('onset_ts'),
+      onset: sleepStart(stages) ?? i('onset_ts'),
       wake: wake,
       inBedMin: i('in_bed_min'),
       awakeMin: i('awake_min'),
@@ -208,7 +241,7 @@ class PicoData {
       deepMin: i('deep_min'),
       efficiency: (s['efficiency'] as num?)?.toDouble(),
       resp: resp is Map ? (resp['value'] as num?)?.toDouble() : null,
-      stages: stageSpans(s['hypnogram']),
+      stages: stages,
       hrToday: [
         for (final p
             in ((await repo.getChart('hr'))['points'] as List? ?? const []))
@@ -216,6 +249,7 @@ class PicoData {
             (t: (p['t'] as num).toInt(), v: (p['v'] as num).toDouble()),
       ],
       series: series,
+      sendsHrv: own && await HealthExporter.sendsHrv(day),
       // A stamp from before waking was for the day without its night.
       sentAt:
           sent != null &&
@@ -259,6 +293,14 @@ List<StageSpan> stageSpans(Object? raw) {
     }
   }
   return out;
+}
+
+/// When sleep began: the window opens at lights out, which can be well before.
+int? sleepStart(List<StageSpan> stages) {
+  for (final s in stages) {
+    if ((stageLane(s.stage) ?? 0) > 0) return s.start;
+  }
+  return null;
 }
 
 /// 0 awake, 1 REM, 2 light, 3 deep; null for a stage that is none of them.
@@ -347,9 +389,9 @@ String hoursMinWords(num minutes) {
   return m < 60 ? '$m min' : '${m ~/ 60} h ${m % 60} min';
 }
 
-/// A value of [m] as it is printed, without its unit. Missing is a dash.
+/// A value of [m] as it is printed, without its unit.
 String show(PicoMetric m, double? v) {
-  if (v == null) return '–';
+  if (v == null) return 'No data';
   if (m == PicoMetric.sleep) return hoursMin(v);
   if (m == PicoMetric.skinTemp) {
     final s = v.abs().toStringAsFixed(1);
@@ -362,6 +404,12 @@ String show(PicoMetric m, double? v) {
 String verdict(PicoMetric m, PicoData d) {
   final v = d.value(m);
   if (v == null) {
+    // Strain is worked out from heart rate, age and sex, so say what to add.
+    if (m == PicoMetric.strain) {
+      final need = d.strain.note ?? '';
+      if (need.contains('name=age')) return 'Add your age in Settings';
+      if (need.contains('name=sex')) return 'Add your sex in Settings';
+    }
     final note = switch (m) {
       PicoMetric.recovery => d.recovery.note,
       PicoMetric.strain => d.strain.note,
@@ -371,17 +419,17 @@ String verdict(PicoMetric m, PicoData d) {
     if (need != null) {
       return need == 1 ? 'Needs 1 more night' : 'Needs $need more nights';
     }
-    if (m == PicoMetric.strain) return 'Nothing measured yet today';
     return m == PicoMetric.skinTemp && d.skinC != null
         ? 'Learning your usual'
-        : 'Not measured';
+        : '';
   }
   if (m == PicoMetric.strain) {
+    // Strain only grows through the day, so a part of today can already be
+    // more than all of yesterday but can never fairly be called lighter.
     final y = d.yesterdayStrain;
-    if (y == null) return 'So far today';
-    final diff = v.round() - y.round();
-    if (diff.abs() <= 3) return 'Close to yesterday';
-    return diff < 0 ? 'Lighter than yesterday' : 'Harder than yesterday';
+    return y != null && v.round() > y.round() + 3
+        ? 'Already above yesterday'
+        : 'So far today';
   }
   if (m == PicoMetric.skinTemp) {
     if (v.abs() < .3) return 'Close to your usual';
@@ -420,4 +468,64 @@ String usualLine(PicoMetric m, PicoData d) {
   if (m == PicoMetric.skinTemp) return 'vs usual';
   final u = d.usual(m);
   return u == null ? 'Learning' : 'Usual ${u.round()}';
+}
+
+/// What today means, in one line, and the measured reason for it.
+({String title, String body}) todayLine(PicoData d) {
+  if (!d.hasNight) {
+    return (
+      title: 'No data from last night',
+      body: d.lastNight == null
+          ? 'Wear your band tonight and it will show up here.'
+          : 'The last night here is ${shortDay(d.lastNight!)}.',
+    );
+  }
+  final v = d.value(PicoMetric.recovery);
+  if (v == null) {
+    return (
+      title: "Learning what's normal for you",
+      body: '${verdict(PicoMetric.recovery, d)}.',
+    );
+  }
+  final usual = d.usual(PicoMetric.recovery);
+  final low = v < 34 || (usual != null && v <= usual - 10);
+  final high = !low && v >= 67;
+  final title = low
+      ? 'Take it easy today'
+      : high
+      ? 'Good day to push'
+      : 'A normal day';
+  String? reason(bool bad) {
+    final h = d.value(PicoMetric.hrv), hu = d.usual(PicoMetric.hrv);
+    if (h != null &&
+        hu != null &&
+        hu > 0 &&
+        (bad ? h <= hu * .9 : h >= hu * 1.1)) {
+      return 'Your HRV is ${(h - hu).abs().round()} ms ${bad ? 'below' : 'above'} usual.';
+    }
+    final r = d.value(PicoMetric.heart), ru = d.usual(PicoMetric.heart);
+    if (r != null && ru != null && (bad ? r - ru >= 3 : ru - r >= 3)) {
+      return 'Your resting heart rate is ${(r - ru).abs().round()} bpm ${bad ? 'above' : 'below'} usual.';
+    }
+    final sleep = d.value(PicoMetric.sleep), su = d.usual(PicoMetric.sleep);
+    if (sleep != null &&
+        su != null &&
+        (bad ? su - sleep >= 30 : sleep - su >= 30)) {
+      return 'You slept ${hoursMinWords((sleep - su).abs())} ${bad ? 'less' : 'more'} than usual.';
+    }
+    return null;
+  }
+
+  final measured = low
+      ? reason(true)
+      : high
+      ? reason(false)
+      : reason(true) ?? reason(false);
+  final diff = usual == null ? null : v - usual;
+  final fallback = diff == null
+      ? 'Still learning your usual.'
+      : diff.abs() <= 3
+      ? 'Recovery is close to your usual.'
+      : 'Recovery is ${diff.abs().round()} points ${diff < 0 ? 'below' : 'above'} your usual.';
+  return (title: title, body: measured ?? fallback);
 }

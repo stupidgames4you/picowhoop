@@ -174,8 +174,11 @@ class ManualSyncResult {
     required this.records,
     required this.healthDays,
     this.message,
+    this.healthOk = true,
   });
 
+  /// False when the health store did not take everything it was offered.
+  final bool healthOk;
   final ManualSyncPhase phase;
   final int records;
   final int healthDays;
@@ -613,6 +616,8 @@ class AppState extends ChangeNotifier {
     // truncated backup fails loudly; `gzip.decoder` returns partial output
     // without raising and would restore short while reporting success.
     final counts = await LocalDb.importFromDbFile(path);
+    // The copy carries the profile too, and a fresh install has none.
+    await _loadProfile();
     // Imported rows include derived day_result/metric_series → refresh rollups.
     try {
       await _derive.finalizeImport(_profile);
@@ -1046,15 +1051,38 @@ class AppState extends ChangeNotifier {
     } catch (e) {
       _log('[profile] compatibility mirror failed: $e');
     }
+    final before = user;
     user = next;
     notifyListeners();
+    // Strain, calories and zones are worked out from these, so stored days are
+    // wrong until they are done again.
+    if (const [
+      'age',
+      'sex',
+      'height_cm',
+      'weight_kg',
+    ].any((k) => before?[k] != next[k])) {
+      unawaited(_reanalyzeForProfile());
+    }
     return next;
+  }
+
+  /// Waits out a pass already running: it started with the old profile, and
+  /// [_reanalyzeForOverride] would quietly do nothing beside it.
+  Future<void> _reanalyzeForProfile() async {
+    for (var i = 0; i < 300 && (reanalyzing || deriving); i++) {
+      await Future<void>.delayed(const Duration(seconds: 1));
+      if (_disposed) return;
+    }
+    await _reanalyzeForOverride();
   }
 
   // ── automatic backup ────────────────────────────────────────────────────────
 
   BackupCadence get backupCadence =>
-      BackupCadence.fromName(Prefs.getString(Prefs.backupCadence, ''));
+      BackupCadence.fromName(
+        Prefs.getString(Prefs.backupCadence, BackupCadence.daily.name),
+      );
 
   DateTime? get lastBackupAt {
     final ms = Prefs.getInt(Prefs.backupLastRunMs, 0);
@@ -2602,7 +2630,7 @@ class AppState extends ChangeNotifier {
           await _armRecovery();
         }
       } else {
-        openSession();
+        unawaited(syncOnOpen());
       }
     }
     unawaited(_checkPendingTaskerBuzz());
@@ -5568,17 +5596,68 @@ class AppState extends ChangeNotifier {
     return operation;
   }
 
+  DateTime? _lastOpenSync;
+
+  /// What opening the app does: the whole of [syncNow], with nothing to press.
+  ///
+  /// At most once in five minutes, because each run re-scores and re-writes
+  /// Apple Health; in between, a reopen only reconnects. A run that cannot
+  /// finish (band out of reach) says nothing: nobody asked for it, and the
+  /// reconnect supervisor keeps trying.
+  Future<void> syncOnOpen() async {
+    if (paired == null) return;
+    final now = DateTime.now();
+    final last = _lastOpenSync;
+    if (!canOpenPairedSession ||
+        (last != null &&
+            now.difference(last).abs() < const Duration(minutes: 5))) {
+      await openSession();
+      return;
+    }
+    // openSession first: it is what reclaims the band after a spell in the
+    // background, and syncNow skips it while the old link still looks alive.
+    final session = openSession();
+    if (_manualSync != null) return session;
+    _lastOpenSync = now;
+    await session;
+    if (_disposed || _background) return;
+    final result = await syncNow();
+    if (result.succeeded) return;
+    _lastOpenSync = null;
+    if (identical(lastManualSyncResult, result)) {
+      manualSyncPhase = ManualSyncPhase.idle;
+      lastManualSyncResult = null;
+      notifyListeners();
+    }
+  }
+
+  /// Anything at all is being fetched, worked out or sent. One quiet flag for
+  /// the turning arrow, so the screens need no words for the steps.
+  bool get refreshing =>
+      syncingNow ||
+      deriving ||
+      derivePending ||
+      const {
+        ManualSyncPhase.connecting,
+        ManualSyncPhase.downloading,
+        ManualSyncPhase.resuming,
+        ManualSyncPhase.processing,
+        ManualSyncPhase.exporting,
+      }.contains(manualSyncPhase);
+
   Future<ManualSyncResult> _syncNowImpl() async {
     ManualSyncResult finish(
       ManualSyncPhase phase, {
       int records = 0,
       int healthDays = 0,
+      bool healthOk = true,
       String? message,
     }) {
       final result = ManualSyncResult(
         phase: phase,
         records: records,
         healthDays: healthDays,
+        healthOk: healthOk,
         message: message,
       );
       manualSyncPhase = phase;
@@ -5632,11 +5711,14 @@ class AppState extends ChangeNotifier {
         // Bevel receives the freshly-derived sleep, HRV and RHR immediately.
         healthDays = await healthSyncNow().timeout(const Duration(minutes: 10));
       }
+      final healthOk = !healthSyncEnabled || _healthExport.lastExportComplete;
       final health = !healthSyncEnabled
           ? '$healthStoreName export is off.'
+          : !healthOk
+          ? '$healthStoreName did not take everything. It will be tried again.'
           : healthDays > 0
           ? '$healthStoreName was updated.'
-          : 'Nothing was written to $healthStoreName.';
+          : '$healthStoreName had everything already.';
       if (historyOutcome(complete: report.complete) ==
           HistoryOutcome.interrupted) {
         return finish(
@@ -5652,6 +5734,7 @@ class AppState extends ChangeNotifier {
         ManualSyncPhase.complete,
         records: report.records,
         healthDays: healthDays,
+        healthOk: healthOk,
         message: 'Sync complete. $health',
       );
     } catch (e) {

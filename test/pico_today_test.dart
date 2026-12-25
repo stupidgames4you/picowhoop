@@ -30,32 +30,99 @@ Widget app(Widget child, {double scale = 1}) => MaterialApp(
   ),
 );
 void main() {
-  testWidgets('strain is above the floating bar and connection comes last', (
-    tester,
-  ) async {
+  testWidgets('first grid row is above the floating bar', (tester) async {
     tester.view.devicePixelRatio = 3;
     tester.view.physicalSize = const Size(1170, 2532);
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
     await tester.pumpWidget(app(const PicoToday(data: example)));
-    final strain = find
-        .ancestor(
-          of: find.text('Strain').first,
-          matching: find.byType(PicoCard),
-        )
+    final card = find
+        .ancestor(of: find.text('HRV').first, matching: find.byType(PicoCard))
         .first;
-    expect(tester.getBottomLeft(strain).dy, lessThanOrEqualTo(756));
-    expect(find.textContaining('45%', findRichText: true), findsOneWidget);
-    final cards = tester.widgetList<PicoCard>(find.byType(PicoCard)).toList();
-    expect(cards.last.glow, isNull);
-  });
-  testWidgets('an empty day waits without invented readings', (tester) async {
-    await tester.pumpWidget(
-      app(const PicoToday(data: PicoData(day: '2026-04-04'))),
+    expect(tester.getBottomLeft(card).dy, lessThanOrEqualTo(756));
+    expect(find.text('45%'), findsNWidgets(2));
+    expect(
+      tester.widgetList<PicoCard>(find.byType(PicoCard)).last.glow,
+      isNull,
     );
-    expect(find.text("Last night isn't here yet"), findsOneWidget);
-    expect(find.text('Collect now'), findsOneWidget);
-    expect(find.byType(PicoNumber), findsNothing);
+  });
+  testWidgets('empty day labels older readings and has no collect button', (
+    tester,
+  ) async {
+    const empty = PicoData(
+      day: '2026-04-04',
+      series: {
+        PicoMetric.hrv: [(day: '2026-04-01', v: 51)],
+        PicoMetric.sleep: [(day: '2026-04-01', v: 440)],
+      },
+    );
+    await tester.pumpWidget(app(const PicoToday(data: empty)));
+    expect(find.text('No data from last night'), findsOneWidget);
+    expect(find.text('Collect now'), findsNothing);
+    expect(find.text('Last: 51 ms, Wed 1 Apr'), findsOneWidget);
+    expect(find.text('No data'), findsWidgets);
+    await tester.scrollUntilVisible(find.text('Last: 7:20 h, Wed 1 Apr'), 250);
+    expect(find.text('Last: 7:20 h, Wed 1 Apr'), findsOneWidget);
+  });
+  testWidgets('updating holds then stops and disposes its timer', (
+    tester,
+  ) async {
+    await tester.pumpWidget(app(const PicoUpdating(active: true)));
+    expect(
+      find.descendant(
+        of: find.byType(PicoUpdating),
+        matching: find.byType(RotationTransition),
+      ),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(app(const PicoUpdating(active: false)));
+    await tester.pump(const Duration(milliseconds: 1499));
+    expect(
+      find.descendant(
+        of: find.byType(PicoUpdating),
+        matching: find.byType(RotationTransition),
+      ),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(
+      find.descendant(
+        of: find.byType(PicoUpdating),
+        matching: find.byType(RotationTransition),
+      ),
+      findsNothing,
+    );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+  });
+  testWidgets('updating is still with reduced motion and cancels on disposal', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(disableAnimations: true),
+          child: const PicoUpdating(active: true),
+        ),
+      ),
+    );
+    expect(
+      find.descendant(
+        of: find.byType(PicoUpdating),
+        matching: find.byType(RotationTransition),
+      ),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(disableAnimations: true),
+          child: const PicoUpdating(active: false),
+        ),
+      ),
+    );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
   });
   for (final scale in [1.0, 2.0]) {
     for (final screen in <Widget>[
@@ -73,6 +140,11 @@ void main() {
       });
     }
   }
+  test('heart reading does not present an older day as today', () {
+    final old = DateTime(2026, 4, 3, 10).millisecondsSinceEpoch ~/ 1000;
+    final d = PicoData(day: '2026-04-04', hrToday: [(t: old, v: 60)]);
+    expect(heartReading(d, null).value, isNull);
+  });
   test('heart window ends at the last measured range', () {
     final ranges = <({double lo, double hi})?>[
       null,

@@ -205,6 +205,14 @@ void main() {
       expect(s.first.end.difference(s.first.start).inMinutes, 5);
     });
 
+    test('a night whose windows were all too thin sends nothing', () {
+      final thin = {
+        ...bundle,
+        'series': {'sdnn_5min': <Object>[]},
+      };
+      expect(healthHrvSamples(thin, isApple: true, midpoint: mid), isEmpty);
+    });
+
     test('an older day falls back to the 5-minute mean, never whole-night', () {
       final old = {...bundle}..remove('series');
       final s = healthHrvSamples(old, isApple: true, midpoint: mid);

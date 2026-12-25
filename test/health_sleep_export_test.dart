@@ -350,6 +350,20 @@ void main() {
       expect(healthSleepStageOf('unknown'), isNull);
     });
 
+    test('a day past the attempt cap is still retried at the backoff', () {
+      final now = DateTime(2026, 8, 5, 13);
+      expect(
+        shouldAttemptHealthExport(
+          attempts: 9,
+          maxAttempts: 6,
+          now: now,
+          lastAttempt: now.subtract(const Duration(hours: 25)),
+          backoff: const Duration(hours: 24),
+        ),
+        isTrue,
+      );
+    });
+
     test('manual sync bypasses retry backoff and attempt cap', () {
       final now = DateTime(2026, 8, 5, 13);
 
@@ -887,7 +901,7 @@ void main() {
     });
 
     test(
-      'Apple replace carries Core stages and noon-to-noon cleanup',
+      'Apple replace carries asleep and awake spans and noon-to-noon cleanup',
       () async {
         const channel = MethodChannel('openstrap/test_healthkit_sleep_full');
         final calls = <MethodCall>[];
@@ -931,9 +945,26 @@ void main() {
         expect(stages, isNotEmpty);
         expect(
           stages.map((raw) => (raw as Map)['stage']).toSet(),
-          containsAll(<String>['awake', 'rem', 'light', 'deep']),
+          {'awake', 'asleep'},
+          reason: 'estimated stages are not sent to Apple Health',
         );
       },
     );
+
+    test('dropping the stages keeps every asleep and awake minute', () {
+      final night = normalizeHealthSleepSession(_overnightBundle())!;
+      final plain = withoutSleepStages(night);
+      int minutes(HealthSleepSession s, bool awake) => s.stages
+          .where((x) => (x.stage == HealthSleepStage.awake) == awake)
+          .fold(0, (sum, x) => sum + x.duration.inMinutes);
+      expect(plain.start, night.start);
+      expect(plain.end, night.end);
+      expect(minutes(plain, true), minutes(night, true));
+      expect(minutes(plain, false), minutes(night, false));
+      for (var i = 1; i < plain.stages.length; i++) {
+        final a = plain.stages[i - 1], b = plain.stages[i];
+        expect(a.end == b.start && a.stage == b.stage, isFalse);
+      }
+    });
   });
 }

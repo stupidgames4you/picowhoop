@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../../state/app_state.dart';
+import '../../data/day_label.dart';
 import '../../l10n/app_localizations.dart';
 import '../revision.dart';
 import '../grammar.dart';
@@ -18,8 +19,11 @@ import 'pico_parts.dart';
       return (value: samples.last.hr.toDouble(), label: 'Live');
     }
   }
-  if (d.hrToday.isEmpty) return (value: null, label: 'Not measured');
-  final p = d.hrToday.last;
+  final today = d.hrToday.where(
+    (p) => dayLabelOf(DateTime.fromMillisecondsSinceEpoch(p.t * 1000)) == d.day,
+  );
+  if (today.isEmpty) return (value: null, label: '');
+  final p = today.reduce((a, b) => a.t > b.t ? a : b);
   return (value: p.v, label: hhmmSec(p.t));
 }
 
@@ -60,150 +64,251 @@ class _PicoTodayState extends State<PicoToday>
     final app = watchAppOf(c), d = data;
     final rebuilt = dbRebuiltCard(dbRebuildOf(c), AppLocalizations.of(c));
     Widget detail(PicoMetric m) => PicoDetail(m, data: widget.data);
+    void open(PicoMetric m) => go(c, detail(m));
+    String last(PicoMetric m) {
+      final p = d!.lastBefore(m);
+      return p == null
+          ? ''
+          : 'Last: ${show(m, p.v)}${m.unit == '%' ? '%' : ' ${m.unit}'}, ${shortDay(p.day)}';
+    }
+
+    Widget gauge(PicoMetric m, double size) {
+      final v = d!.value(m);
+      final usual = d.usual(PicoMetric.sleep);
+      final fraction = m == PicoMetric.sleep
+          ? (v != null && usual != null && usual > 0
+                ? (v / usual).clamp(0.0, 1.0).toDouble()
+                : 0.0)
+          : ((v ?? 0) / 100).clamp(0.0, 1.0).toDouble();
+      return Expanded(
+        child: Pressable(
+          onTap: () => open(m),
+          semanticLabel:
+              '${m.title}, ${show(m, v)}${v != null && m != PicoMetric.sleep ? '%' : ''}',
+          child: Column(
+            children: [
+              SizedBox(
+                width: size,
+                height: 86,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    if (m == PicoMetric.recovery)
+                      LeafGauge(v, size: size, track: Glow.line)
+                    else
+                      CustomPaint(
+                        size: Size.square(size),
+                        painter: _Ring(fraction, m.glow.hi),
+                      ),
+                    Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: FittedBox(
+                        child: Text(
+                          '${show(m, v)}${v != null && m != PicoMetric.sleep ? '%' : ''}',
+                          style: Glow.type(
+                            v == null ? 13 : 18,
+                            FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 4),
+              FittedBox(child: Text(m.title, style: picoSmall(Glow.mut))),
+            ],
+          ),
+        ),
+      );
+    }
+
+    Widget metric(PicoMetric m, {bool now = false}) {
+      final reading = now ? heartReading(d!, app) : null;
+      final value = now ? reading!.value : d!.value(m);
+      final label = now ? 'Heart rate now' : m.title;
+      String oldHeart() {
+        final earlier = d!.hrToday.where(
+          (p) =>
+              dayLabelOf(
+                DateTime.fromMillisecondsSinceEpoch(p.t * 1000),
+              ).compareTo(d.day) <
+              0,
+        );
+        if (earlier.isEmpty) return '';
+        final p = earlier.reduce((a, b) => a.t > b.t ? a : b);
+        final date = dayLabelOf(
+          DateTime.fromMillisecondsSinceEpoch(p.t * 1000),
+        );
+        return 'Last: ${p.v.round()} bpm, ${shortDay(date)}';
+      }
+
+      final sub = value == null
+          ? (now ? oldHeart() : last(m))
+          : now
+          ? reading!.label
+          : usualLine(m, d!);
+      return Expanded(
+        child: PicoCard(
+          // No colour without a number, so a missing one is plain to see.
+          glow: value == null ? null : m.glow,
+          pad: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          label: [
+            label,
+            '${show(m, value)}${value == null ? '' : ' ${m.unit}'}',
+            if (sub.isNotEmpty) sub,
+          ].join(', '),
+          onTap: () => open(m),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label, style: picoSmall()),
+              const SizedBox(height: 4),
+              PicoNumber(show(m, value), m.unit, size: 32),
+              if (sub.isNotEmpty) Text(sub, style: picoSmall(), maxLines: 2),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final line = d == null ? null : todayLine(d);
+    final lastRecord = app?.lastRecordAt;
+    final recordText = lastRecord == null
+        ? ''
+        : 'Band data to ${dayLabelOf(lastRecord.toLocal()) == d?.day ? hhmm(lastRecord) : shortDay(dayLabelOf(lastRecord.toLocal()))}';
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(16, picoTop(c), 16, picoBottom(c)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          PicoTitle('Today', d == null ? '' : longDay(d.day)),
+          PicoTitle(
+            'Today',
+            d == null ? '' : longDay(d.day),
+            updating: app?.refreshing == true,
+          ),
           if (rebuilt != null) ...[rebuilt, const SizedBox(height: 12)],
           if (loading)
-            const Center(child: CircularProgressIndicator())
+            const SizedBox.shrink()
           else if (failed || d == null) ...[
             Text("Your saved data couldn't be read.", style: picoBody()),
             const SizedBox(height: 12),
             PicoButton('Try again', onTap: loadPico),
           ] else ...[
-            if (d.hasNight) ...[
-              PicoCard(
-                glow: Glow.recovery,
-                label:
-                    'Recovery, ${show(PicoMetric.recovery, d.value(PicoMetric.recovery))}${d.value(PicoMetric.recovery) == null ? '' : '%'}, ${verdict(PicoMetric.recovery, d)}',
-                onTap: () => go(c, detail(PicoMetric.recovery)),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('Recovery', style: picoLabel()),
-                              PicoNumber(
-                                show(
-                                  PicoMetric.recovery,
-                                  d.value(PicoMetric.recovery),
-                                ),
-                                '%',
-                                size: 62,
-                              ),
-                              Text(
-                                verdict(PicoMetric.recovery, d),
-                                style: Glow.type(17, FontWeight.w700),
-                              ),
-                            ],
-                          ),
-                        ),
-                        LeafGauge(d.value(PicoMetric.recovery), size: 96),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Divider(color: Glow.veil(.3), height: 1),
-                    const SizedBox(height: 8),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        for (final m in [
-                          PicoMetric.hrv,
-                          PicoMetric.heart,
-                          PicoMetric.skinTemp,
-                        ])
-                          Expanded(
-                            child: PressableMetric(
-                              m: m,
-                              data: d,
-                              onTap: () => go(c, detail(m)),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ],
-                ),
+            PicoCard(
+              pad: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  gauge(PicoMetric.strain, 76),
+                  gauge(PicoMetric.recovery, 86),
+                  gauge(PicoMetric.sleep, 76),
+                ],
               ),
-              const SizedBox(height: 12),
-              PicoCard(
-                glow: Glow.sleep,
-                label:
-                    'Sleep, ${show(PicoMetric.sleep, d.value(PicoMetric.sleep))}, ${verdict(PicoMetric.sleep, d)}',
-                onTap: () => go(c, detail(PicoMetric.sleep)),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    PicoCardHead(
-                      'Sleep',
-                      d.onset != null && d.wake != null
-                          ? '${hhmmSec(d.onset!)} to ${hhmmSec(d.wake!)}'
-                          : '',
-                    ),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              PicoNumber(
-                                show(
-                                  PicoMetric.sleep,
-                                  d.value(PicoMetric.sleep),
-                                ),
-                                'h',
-                                size: 44,
-                              ),
+            ),
+            const SizedBox(height: 12),
+            PicoCard(
+              pad: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(line!.title, style: Glow.type(19, FontWeight.w800)),
+                  const SizedBox(height: 4),
+                  Text(line.body, style: picoSmall(Glow.mut)),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  metric(PicoMetric.hrv),
+                  const SizedBox(width: 12),
+                  metric(PicoMetric.heart),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  metric(PicoMetric.skinTemp),
+                  const SizedBox(width: 12),
+                  metric(PicoMetric.heart, now: true),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            PicoCard(
+              glow: d.value(PicoMetric.sleep) == null ? null : Glow.sleep,
+              onTap: () => open(PicoMetric.sleep),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  PicoCardHead(
+                    'Sleep',
+                    d.onset != null && d.wake != null
+                        ? '${hhmmSec(d.onset!)} to ${hhmmSec(d.wake!)}'
+                        : '',
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            PicoNumber(
+                              show(PicoMetric.sleep, d.value(PicoMetric.sleep)),
+                              'h',
+                              size: 44,
+                            ),
+                            if (d.value(PicoMetric.sleep) == null &&
+                                last(PicoMetric.sleep).isNotEmpty)
+                              Text(last(PicoMetric.sleep), style: picoSmall()),
+                            if (verdict(PicoMetric.sleep, d).isNotEmpty)
                               Text(
                                 verdict(PicoMetric.sleep, d),
                                 style: picoSmall(),
                               ),
-                            ],
-                          ),
+                          ],
                         ),
-                        SizedBox(width: 140, child: NightLanes(d.stages)),
-                      ],
-                    ),
-                  ],
-                ),
+                      ),
+                      if (d.hasNight && !bigText(c))
+                        SizedBox(width: 120, child: NightLanes(d.stages)),
+                    ],
+                  ),
+                  if (d.hasNight && bigText(c)) NightLanes(d.stages),
+                ],
               ),
-              const SizedBox(height: 12),
-            ] else ...[
-              TodayWaiting(app: app, onOpenSync: widget.onOpenSync),
-              const SizedBox(height: 12),
-            ],
-            if (d.hasNight || d.value(PicoMetric.strain) != null) ...[
-              PicoCard(
-                glow: Glow.strain,
-                label:
-                    'Strain, ${show(PicoMetric.strain, d.value(PicoMetric.strain))}${d.value(PicoMetric.strain) == null ? '' : '%'}, ${verdict(PicoMetric.strain, d)}',
-                onTap: () => go(c, detail(PicoMetric.strain)),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('Strain', style: picoLabel()),
-                          Text('So far today', style: picoSmall()),
-                          PicoNumber(
-                            show(PicoMetric.strain, d.value(PicoMetric.strain)),
-                            '%',
-                            size: 44,
-                          ),
+            ),
+            const SizedBox(height: 12),
+            PicoCard(
+              glow: d.value(PicoMetric.strain) == null ? null : Glow.strain,
+              onTap: () => open(PicoMetric.strain),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Strain', style: picoLabel()),
+                        Text('So far today', style: picoSmall()),
+                        PicoNumber(
+                          show(PicoMetric.strain, d.value(PicoMetric.strain)),
+                          '%',
+                          size: 44,
+                        ),
+                        if (verdict(PicoMetric.strain, d).isNotEmpty)
                           Text(
                             verdict(PicoMetric.strain, d),
                             style: picoSmall(),
                           ),
-                        ],
-                      ),
+                      ],
                     ),
+                  ),
+                  if (!bigText(c))
                     MiniBars(
                       barsOf(
                         PicoMetric.strain,
@@ -212,77 +317,28 @@ class _PicoTodayState extends State<PicoToday>
                       ),
                       Glow.strain.hi,
                     ),
-                  ],
-                ),
+                ],
               ),
-              const SizedBox(height: 12),
-            ],
-            if (d.hasNight || heartReading(d, app).value != null) ...[
-              Builder(
-                builder: (c) {
-                  final reading = heartReading(d, app);
-                  final ranges = twoHourRanges(d.hrToday, d.day);
-                  final got = [for (final r in ranges) ?r];
-                  final bars = heartBars(heartWindow(ranges));
-                  return PicoCard(
-                    glow: Glow.heart,
-                    label:
-                        'Heart rate, ${reading.value?.round().toString() ?? 'not measured'}, ${reading.label}',
-                    onTap: () => go(c, detail(PicoMetric.heart)),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('Heart rate', style: picoLabel()),
-                              PicoNumber(
-                                reading.value?.round().toString() ?? '–',
-                                'bpm',
-                                size: 44,
-                              ),
-                              Text(reading.label, style: picoSmall()),
-                              if (got.isNotEmpty)
-                                Text(
-                                  '${got.map((x) => x.lo).reduce(math.min).round()} to ${got.map((x) => x.hi).reduce(math.max).round()} today',
-                                  style: picoSmall(),
-                                ),
-                            ],
-                          ),
-                        ),
-                        MiniBars(bars, Glow.heart.hi),
-                      ],
-                    ),
-                  );
-                },
-              ),
-              const SizedBox(height: 12),
-            ],
+            ),
+            const SizedBox(height: 12),
             PicoCard(
-              label: d.hasNight
-                  ? 'Where last night is, collected'
-                  : 'Where last night is, not collected yet',
               onTap: widget.onOpenSync,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   PicoCardHead(
-                    !d.hasNight
-                        ? 'Not collected yet'
-                        : app?.healthSyncEnabled != true
+                    app?.healthSyncEnabled != true
                         ? 'Apple Health is off'
-                        : d.sentAt == null
-                        ? 'Not in Apple Health yet'
-                        : 'Ready for Bevel',
-                    !d.hasNight
-                        ? (app?.lastDataAt == null
-                              ? ''
-                              : 'Band seen ${hhmm(app!.lastDataAt!)}')
-                        : app?.healthSyncEnabled != true
+                        : !d.hasNight
+                        ? 'Waiting for last night'
+                        : d.sentAt != null
+                        ? 'Up to date'
+                        : 'Not in Apple Health yet',
+                    app?.healthSyncEnabled != true
                         ? 'Turn on'
-                        : d.sentAt == null
-                        ? ''
-                        : 'Sent ${hhmm(d.sentAt!)}',
+                        : d.sentAt != null
+                        ? 'Sent ${hhmm(d.sentAt!)}'
+                        : recordText,
                   ),
                   const SizedBox(height: 12),
                   RouteDots(
@@ -300,88 +356,30 @@ class _PicoTodayState extends State<PicoToday>
   }
 }
 
-class PressableMetric extends StatelessWidget {
-  final PicoMetric m;
-  final PicoData data;
-  final VoidCallback onTap;
-  const PressableMetric({
-    super.key,
-    required this.m,
-    required this.data,
-    required this.onTap,
-  });
+class _Ring extends CustomPainter {
+  final double fraction;
+  final Color color;
+  const _Ring(this.fraction, this.color);
   @override
-  Widget build(BuildContext c) => Pressable(
-    onTap: onTap,
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(
-        minHeight: 44,
-        minWidth: double.infinity,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            m == PicoMetric.heart ? 'Resting' : m.title,
-            style: Glow.type(14, FontWeight.w600),
-          ),
-          PicoNumber(show(m, data.value(m)), '', size: 26),
-          Text(
-            usualLine(m, data),
-            maxLines: 2,
-            style: Glow.type(13, FontWeight.w600, color: C.white),
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-class TodayWaiting extends StatelessWidget {
-  final AppState? app;
-  final VoidCallback? onOpenSync;
-  const TodayWaiting({super.key, this.app, this.onOpenSync});
-  @override
-  Widget build(BuildContext c) {
-    final active =
-        app?.syncingNow == true || app?.syncSnapshot['active'] == true;
-    final working = app?.deriving == true || app?.derivePending == true;
-    return PicoCard(
-      child: Column(
-        children: [
-          const LeafGauge(null, size: 132, track: Glow.line),
-          const SizedBox(height: 16),
-          Text(
-            active
-                ? 'Copying last night from your band'
-                : working
-                ? 'Working out last night'
-                : "Last night isn't here yet",
-            textAlign: TextAlign.center,
-            style: picoHead(),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            active
-                ? 'Keep your band close while the data is copied.'
-                : working
-                ? 'Your data is being worked out.'
-                : 'Bring your band close and collect your latest data.',
-            textAlign: TextAlign.center,
-            style: picoBody(Glow.mut),
-          ),
-          const SizedBox(height: 16),
-          PicoButton(
-            'Collect now',
-            onTap: active || working
-                ? null
-                : () {
-                    syncOf(c)?.call();
-                    onOpenSync?.call();
-                  },
-          ),
-        ],
-      ),
-    );
+  void paint(Canvas canvas, Size size) {
+    final rect = (Offset.zero & size).deflate(5);
+    final pen = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 7
+      ..strokeCap = StrokeCap.round;
+    canvas.drawArc(rect, 0, math.pi * 2, false, pen..color = Glow.line);
+    if (fraction > 0) {
+      canvas.drawArc(
+        rect,
+        -math.pi / 2,
+        math.pi * 2 * fraction,
+        false,
+        pen..color = color,
+      );
+    }
   }
+
+  @override
+  bool shouldRepaint(_Ring old) =>
+      fraction != old.fraction || color != old.color;
 }

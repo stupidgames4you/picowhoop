@@ -399,6 +399,8 @@ class Motion {
   /// the screen (see `BreathRing.t`); this is only how long a cycle lasts, and
   /// the screen must not start it at all when [enabled] is false.
   static const breath = Duration(seconds: 5);
+  static const updatingTurn = Duration(seconds: 1);
+  static const updatingHold = Duration(milliseconds: 1500);
 }
 
 /// Collapse [d] to zero when the user has asked for reduced motion. Every

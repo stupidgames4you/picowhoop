@@ -335,6 +335,13 @@ bool shouldPauseMaintenanceTraffic({required bool offloadActive}) =>
 /// infinite re-request loop.
 const int kBurstValidationAttemptLimit = 15;
 
+/// WHOOP 4 only: after this many offloads IN A ROW ended with every attempt
+/// short (30 deliveries, no complete chunk between them), the count itself is
+/// what is wrong, not the link. Stop enforcing it for the rest of this app run
+/// and go back to log-only, so a wrong assumption can never leave the band
+/// refusing to hand over new nights.
+const int kCountGateDistrustAfter = 2;
+
 /// How long a terminal `Stuck` keeps refusing drain work within one connection.
 ///
 /// The latch exists to survive the band's re-offer storm: after an abort it
@@ -1883,6 +1890,7 @@ class BleEngine {
   // rather than only as a single overwritten sync_ledger row. Pure
   // observability — does NOT gate or retry anything.
   int _burstMismatchTotal = 0; // across the engine's lifetime
+  int _gen4StuckInARow = 0; // see [kCountGateDistrustAfter]
   int _burstMismatchStreak =
       0; // consecutive mismatched bursts, reset by connect + by a clean burst
   // Per-revision packet accounting for the historical drain (gap detection +
@@ -5640,6 +5648,7 @@ class BleEngine {
       // to mean terminal for the session.
       session.historyStuck = true;
       session.historyStuckAt = DateTime.now();
+      if (kWhoopGen4.id == session.entry.id) _gen4StuckInARow++;
       _log(
         '[SYNC] burst still short after '
         '${d.consecutiveValidationFailures} attempts — aborting history for '
@@ -6041,14 +6050,12 @@ class BleEngine {
       // the attempt number, and the slack, the gate actually judged this burst
       // under.
       final failuresBefore = d.consecutiveValidationFailures;
-      // The count-gate membership rules and the failure-result retry cycle
-      // are pinned on gen5 hardware only. On gen4 the gap between expected
-      // and actual varies run to run with no fixed offset, and a hard gate
-      // turns that into a permanent stall (15 failures → abort → Stuck) on a
-      // band whose count semantics nothing has pinned — so gen4 keeps the
-      // advisory-only behaviour until a gen4 capture settles it. That is the
-      // whole content of [BandEntry.burstCountGateEnforced]; do not flip it.
-      final gateEnforced = session.entry.burstCountGateEnforced;
+      // Enforced on both bands (see [BandEntry.burstCountGateEnforced] for the
+      // gen4 evidence). A frame that failed its checksum never reaches the
+      // tally, so this refuses a damaged chunk as well as a short one.
+      final gateEnforced =
+          session.entry.burstCountGateEnforced &&
+          _gen4StuckInARow < kCountGateDistrustAfter;
       final validated =
           expected == null ||
           !gateEnforced ||
@@ -6133,6 +6140,7 @@ class BleEngine {
         return;
       } else if (gateEnforced) {
         _burstMismatchStreak = 0;
+        _gen4StuckInARow = 0;
       } else if (shortfall != 0) {
         // gen4: advisory only — record the mismatch for observability, keep
         // ACKing exactly as the proven flow always has.
@@ -6142,7 +6150,7 @@ class BleEngine {
           '[SYNC] burst packet-count mismatch (ADVISORY, gen4): '
           'expected=$expected counted=${d.currentBurstTrafficCount} '
           'dropped_this_burst=$droppedThisBurst short_by=$shortfall — '
-          'ACKing as always; the gen4 count semantics are unpinned.',
+          'ACKing; the count is not enforced on this band right now.',
         );
         await _bestEffortLedgerWrite(
           () => LocalDb.upsertSyncLedgerEntry(

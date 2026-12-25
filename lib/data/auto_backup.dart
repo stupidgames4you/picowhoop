@@ -26,10 +26,8 @@ import 'package:path_provider/path_provider.dart';
 
 import 'db.dart';
 
-/// How often a backup is taken. Off is the default: this writes an unencrypted
-/// copy of everything the app knows about you into a folder other apps can
-/// reach, and that is a choice to make deliberately rather than one to
-/// discover later.
+/// How often a backup is taken. Daily unless switched off: the band erases its
+/// own copy, so this phone may hold the only one there is.
 enum BackupCadence {
   off,
   daily,
@@ -53,12 +51,12 @@ enum BackupCadence {
 
 /// Folder name. Spelled out so it is obvious what it is when someone finds it
 /// in Files or a file manager.
-const kBackupDirName = 'OpenStrap Backups';
+const kBackupDirName = 'PicoWhoop Backups';
 
-/// How many backups are kept. Enough to survive noticing a problem a few days
-/// late, few enough that the folder does not grow without bound — each file is
-/// a full copy of the database.
-const kBackupsKept = 5;
+/// How many backups are kept. Each is a full copy of a database that keeps the
+/// band's original bytes forever, so only the last two: today's, and one from
+/// before anything that went wrong today.
+const kBackupsKept = 2;
 
 /// Whether a backup is due.
 ///

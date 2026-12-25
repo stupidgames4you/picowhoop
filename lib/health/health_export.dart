@@ -134,7 +134,9 @@ bool healthDeleteClearedRange({required bool deleted, required bool ios}) =>
 /// `kAlgoVersion` — derived metrics are unchanged.
 /// `apple-native-2`: HRV moved from whole-night SDNN to the 5-minute SDNN index
 /// ([healthHrvValue]), and energy from flat to hourly placement.
-const kHealthSleepExportEpoch = 'apple-native-2';
+/// `apple-native-3`: asleep and awake only, so stages already written are
+/// replaced.
+const kHealthSleepExportEpoch = 'apple-native-3';
 const kHealthSleepExportEpochCursor = 'health_sleep_export_epoch';
 
 Future<void> ensureHealthSleepExportEpoch({
@@ -204,7 +206,9 @@ List<({DateTime start, DateTime end, double value})> healthHrvSamples(
               value: (w['v'] as num).toDouble(),
             ),
     ];
-    if (samples.isNotEmpty) return samples;
+    // Stored but empty means every window of the night failed its coverage
+    // check. The mean is made from the same thin beats, so send nothing.
+    if (windows is List) return samples;
   }
   final v = healthHrvValue(bundle, isApple: isApple);
   return [
@@ -256,7 +260,8 @@ bool shouldAttemptHealthExport({
   if (lastSuccess != null && now.difference(lastSuccess) < minRewriteInterval) {
     return false;
   }
-  if (attempts >= maxAttempts) return false;
+  // At [maxAttempts] a day stops holding newer days back; it is still retried,
+  // at the longest backoff, until the store takes it.
   return lastAttempt == null || now.difference(lastAttempt) >= backoff;
 }
 
@@ -661,10 +666,10 @@ class HealthExporter {
   // derivation_engine.dart marks a pathological day with a skip marker
   // "so it isn't retried forever" and caps per-day compute so "the sweep
   // always makes progress"; the BLE layer's BondRefusalGiveUp does the same
-  // (give up after N refusals rather than retry forever). We follow that
-  // convention: back off with growing spacing, and after _kMaxExportAttempts
-  // give up on that specific day (log it, let the cursor advance past it)
-  // rather than wedge the pipeline. Note this only matters for genuine
+  // (give up after N refusals rather than retry forever). So: back off with
+  // growing spacing, and after _kMaxExportAttempts let the cursor advance past
+  // that day rather than wedge the pipeline. The day itself stays owed: its
+  // retry entry is kept, and it is tried once a day until it lands. Note this only matters for genuine
   // thrown errors or false results from the health-store APIs. A returned
   // false is not success and must keep the day out of the exported prefix.
   static const _kRetryCursor = 'health_export_retry_state';
@@ -715,11 +720,32 @@ class HealthExporter {
     }
   }
 
+  /// Whether that day's HRV is something the store gets at all. It is the
+  /// 5-minute SDNN on Apple, so an RMSSD on screen does not answer this.
+  static Future<bool> sendsHrv(String date) async {
+    try {
+      final raw = (await LocalDb.dayResult(date))?['payload_json'];
+      if (raw is! String) return false;
+      return healthHrvSamples(
+        (jsonDecode(raw) as Map).cast<String, dynamic>(),
+        isApple: isApple,
+        midpoint: DateTime.now(),
+      ).isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// False when the last [exportAll] could not run or left a day the store has
+  /// not accepted. Its return value cannot say so: 0 also means "nothing new".
+  bool lastExportComplete = false;
+
   Future<int> exportAll({
     bool reset = false,
     bool forceRetry = false,
     void Function(int days)? onProgress,
   }) async {
+    lastExportComplete = false;
     await _ensureConfigured();
     if (await _androidUnavailable() != null) return 0; // HC missing/outdated
     try {
@@ -746,7 +772,11 @@ class HealthExporter {
       for (final row in rows) {
         final date = (row['day_id'] ?? row['date'])?.toString();
         if (date == null || date.isEmpty) continue;
-        if (cursor.isNotEmpty && date.compareTo(cursor) <= 0) continue;
+        if (cursor.isNotEmpty && date.compareTo(cursor) <= 0) {
+          // Passed by the cursor without ever being accepted: still owed.
+          final owed = (retryState[date] as Map?)?['attempts'];
+          if (owed is! num || owed < _kMaxExportAttempts) continue;
+        }
         pendingDays.add((
           date: date,
           finalized: (row['finalized'] as num?)?.toInt() == 1,
@@ -930,6 +960,7 @@ class HealthExporter {
 
       exportBulk = (String? androidSleepAlreadyWritten) async {
         var done = 0;
+        var missed = false;
         var newCursor = cursor;
         var prefixContiguous = true; // still extending the finalized prefix?
         for (final day in pendingDays.reversed) {
@@ -1017,12 +1048,13 @@ class HealthExporter {
                 'finalized': finalized,
               };
               retryStateDirty = true;
+              giveUp = nextAttempts >= _kMaxExportAttempts;
               debugPrint(
                 '[health] day $date export incomplete (attempt $nextAttempts/$_kMaxExportAttempts)',
               );
               if (nextAttempts >= _kMaxExportAttempts) {
                 debugPrint(
-                  '[health] day $date exceeded $_kMaxExportAttempts export attempts — giving up, will stop blocking newer days',
+                  '[health] day $date exceeded $_kMaxExportAttempts export attempts — no longer blocks newer days, retried daily',
                 );
               }
             }
@@ -1031,7 +1063,11 @@ class HealthExporter {
           if (ok) {
             done++;
             onProgress?.call(done);
+          } else if (attempts > 0 || retryState[date]?['attempts'] != null) {
+            missed = true;
           }
+          // An owed day behind the cursor must not move it back or stop it.
+          if (cursor.isNotEmpty && date.compareTo(cursor) <= 0) continue;
           // Advance the cursor only while the finalized prefix stays unbroken —
           // a non-finalized day, a still-backing-off retry, or a day still
           // under the attempt cap all stop it (re-checked next pass); a
@@ -1052,6 +1088,7 @@ class HealthExporter {
         debugPrint(
           '[health] exported $done day(s); finalized-cursor=$newCursor',
         );
+        lastExportComplete = !missed;
         return done;
       };
 

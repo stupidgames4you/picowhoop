@@ -1665,44 +1665,5 @@ void _burstOrdering() {
             reason: 'the fuse measures real drain progress, not chatter');
       });
     });
-
-    test('gen4 keeps the advisory-only count behaviour', () async {
-      final logs = <String>[];
-      final frames = <Uint8List>[];
-      final engine = BleEngine(
-        onRecord: (_, _) async {},
-        onState: (_) {},
-        log: logs.add,
-      );
-      engine.debugInstallFakeLink(
-        onWrite: (f) async {
-          frames.add(f);
-          return true;
-        },
-        band: BandProfile.gen4,
-      );
-      engine.debugReceiveFrame(Frame(_historyStart(), true, true),
-          role: 'data');
-      engine.debugReceiveFrame(
-        Frame(_gen4Inner(version: 24, ts: _wallNow() - 3600, counter: 9000),
-            true, true),
-        role: 'data',
-      );
-      engine.debugReceiveFrame(
-          Frame(_historyEnd(expected: 5, token: 0x9900), true, true),
-          role: 'data');
-      await pumpEventQueue();
-
-      expect(logs.any((l) => l.contains('ADVISORY, gen4')), isTrue,
-          reason: 'the mismatch is still visible');
-      expect(logs.any((l) => l.contains('Burst packet-count SHORT')), isFalse,
-          reason: 'but never refused — gen4 count semantics are unpinned');
-      final ops = frames
-          .map((f) => parseFrame(f))
-          .where((p) => p != null && p.valid)
-          .map((p) => p!.inner[2]);
-      expect(ops, isNot(contains(Cmd.abortHistoricalTransmits)));
-      expect(engine.historyStuckThisSession, isFalse);
-    });
   });
 }

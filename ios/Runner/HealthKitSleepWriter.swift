@@ -124,6 +124,9 @@ enum HealthKitSleepWriter {
   private static func sleepValue(_ stage: String?) -> HKCategoryValueSleepAnalysis? {
     switch stage {
     case "awake": return .awake
+    case "asleep":
+      if #available(iOS 16.0, *) { return .asleepUnspecified }
+      return .asleep
     case "rem":
       if #available(iOS 16.0, *) { return .asleepREM }
       return .asleep

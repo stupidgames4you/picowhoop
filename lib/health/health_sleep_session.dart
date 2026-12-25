@@ -2,7 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
-enum HealthSleepStage { awake, rem, light, deep }
+/// [asleep] is "asleep, stage not stated" — see [withoutSleepStages].
+enum HealthSleepStage { awake, rem, light, deep, asleep }
 
 class HealthSleepStageInterval {
   const HealthSleepStageInterval({
@@ -40,6 +41,34 @@ class HealthSleepSession {
     'endTime': end.millisecondsSinceEpoch,
     'stages': stages.map((stage) => stage.toMap()).toList(),
   };
+}
+
+/// The same night saying only asleep or awake.
+///
+/// Apple Health gets this. On the five nights compared with an Apple Watch the
+/// estimated deep sleep read about twice the Watch's, and an app reading Health
+/// takes a written stage as fact. Asleep and awake time, and gaps, stay exactly
+/// as measured; the app itself still shows the stages, labelled estimated.
+HealthSleepSession withoutSleepStages(HealthSleepSession night) {
+  final out = <HealthSleepStageInterval>[];
+  for (final s in night.stages) {
+    final stage = s.stage == HealthSleepStage.awake
+        ? HealthSleepStage.awake
+        : HealthSleepStage.asleep;
+    final last = out.isEmpty ? null : out.last;
+    if (last != null && last.stage == stage && last.end == s.start) {
+      out[out.length - 1] = HealthSleepStageInterval(
+        start: last.start,
+        end: s.end,
+        stage: stage,
+      );
+    } else {
+      out.add(
+        HealthSleepStageInterval(start: s.start, end: s.end, stage: stage),
+      );
+    }
+  }
+  return HealthSleepSession(start: night.start, end: night.end, stages: out);
 }
 
 HealthSleepSession? normalizeHealthSleepSession(Map<String, dynamic> bundle) {
@@ -384,7 +413,7 @@ class MethodChannelHealthKitSleepSessionWriter
 }
 
 /// HealthKit has no SleepSessionRecord. One native replace writes `inBed` plus
-/// stages (`asleepCore` for light) and deletes *our* overlapping samples in the
+/// asleep/awake spans (no stages, see [withoutSleepStages]) and deletes *our* overlapping samples in the
 /// noon-to-noon window Dart already computed.
 ///
 /// The Flutter `health` plugin is not used on this path: unknown keys (notably
@@ -409,7 +438,7 @@ class HealthKitSleepSessionExporter {
     return writer.replace(
       cleanupStart: window.start,
       cleanupEnd: window.end,
-      session: session,
+      session: session == null ? null : withoutSleepStages(session),
     );
   }
 }
