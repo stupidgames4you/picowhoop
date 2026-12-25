@@ -18,6 +18,7 @@ enum PicoMetric {
   strain('Strain', '%', Glow.strain, 'strain', 0),
   hrv('HRV', 'ms', Glow.hrv, 'hrv', 0),
   heart('Resting heart', 'bpm', Glow.heart, 'resting_hr', 0),
+  breathing('Breathing', 'per min', Glow.breathing, 'resp_rate', 1),
   skinTemp('Skin temp', '°C', Glow.skinTemp, 'skin_temp_delta_c', 1);
 
   const PicoMetric(this.title, this.unit, this.glow, this.chartKey, this.dp);
@@ -71,7 +72,6 @@ class PicoData {
       targetLo,
       targetHi,
       usualStrainNow;
-  final List<DayValue> respSeries;
   final PicoStress stress;
   final List<StageSpan> stages;
   final List<HrPoint> hrToday;
@@ -111,7 +111,6 @@ class PicoData {
     this.targetLo,
     this.targetHi,
     this.usualStrainNow,
-    this.respSeries = const [],
     this.stress = const PicoStress(),
     this.efficiency,
     this.resp,
@@ -138,6 +137,7 @@ class PicoData {
       strain.value == null ? null : strainPercent(strain.value!),
     PicoMetric.hrv => hrv.value?.toDouble(),
     PicoMetric.heart => rhr.value?.toDouble(),
+    PicoMetric.breathing => resp,
     PicoMetric.skinTemp => skinDelta,
   };
 
@@ -264,7 +264,6 @@ class PicoData {
         ? earlier[middle]
         : (earlier[middle - 1] + earlier[middle]) / 2;
     final stressMap = await repo.getStillStress();
-    final respChart = await repo.getChart('resp_rate');
     final wake = i('wake_ts');
     final resp = s['resp'];
     final sent = await HealthExporter.sentAt(day);
@@ -279,21 +278,6 @@ class PicoData {
       targetLo: lo is num ? strainPercent(lo) : null,
       targetHi: hi is num ? strainPercent(hi) : null,
       usualStrainNow: median == null ? null : strainPercent(median),
-      respSeries: [
-        for (final p
-            in (respChart['points'] is List
-                ? respChart['points'] as List
-                : const []))
-          if (p is Map && p['v'] is num && p['t'] is num)
-            (
-              day: dayLabelOf(
-                DateTime.fromMillisecondsSinceEpoch(
-                  (p['t'] as num).toInt() * 1000,
-                ),
-              ),
-              v: (p['v'] as num).toDouble(),
-            ),
-      ],
       stress: PicoStress(
         score: (stressMap['score'] as num?)?.toInt(),
         daysHave: (stressMap['days_have'] as num?)?.toInt() ?? 0,
@@ -543,6 +527,11 @@ String verdict(PicoMetric m, PicoData d) {
   }
   final u = d.usual(m);
   if (u == null) return 'Learning your usual';
+  if (m == PicoMetric.breathing) {
+    final by = v - u;
+    if (by.abs() < .3) return 'About your usual';
+    return '${by.abs().toStringAsFixed(1)} ${by > 0 ? 'above' : 'below'} usual';
+  }
   final diff = v.round() - u.round();
   switch (m) {
     case PicoMetric.sleep:
@@ -563,7 +552,7 @@ String usualLine(PicoMetric m, PicoData d) {
   if (d.value(m) == null) return verdict(m, d);
   if (m == PicoMetric.skinTemp) return 'vs usual';
   final u = d.usual(m);
-  return u == null ? 'Learning' : 'Usual ${u.round()}';
+  return u == null ? 'Learning' : 'Usual ${u.toStringAsFixed(m.dp)}';
 }
 
 /// What today means, in one line, and the measured reason for it.

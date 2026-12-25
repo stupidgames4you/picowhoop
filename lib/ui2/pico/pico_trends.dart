@@ -29,7 +29,7 @@ class _PicoTrendsState extends State<PicoTrends>
   @override
   Widget build(BuildContext c) {
     final d = data;
-    Widget card(PicoMetric m) => PicoCard(
+    Widget card(PicoMetric m, {bool wide = false}) => PicoCard(
       glow: m.glow,
       label: [
         m.title,
@@ -37,20 +37,38 @@ class _PicoTrendsState extends State<PicoTrends>
         if (verdict(m, d).isNotEmpty) verdict(m, d),
       ].join(', '),
       onTap: () => go(c, PicoDetail(m, data: widget.data)),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 154),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(m.title, style: Glow.type(15, FontWeight.w700)),
-            PicoNumber(show(m, d.value(m)), m.unit, size: 36),
-            PicoSpark(d.lastDays(m, 14), m.glow.hi),
-            if (verdict(m, d).isNotEmpty)
-              Text(verdict(m, d), style: picoSmall()),
-          ],
-        ),
-      ),
+      child: wide
+          ? Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(m.title, style: Glow.type(15, FontWeight.w700)),
+                      PicoNumber(show(m, d.value(m)), m.unit, size: 36),
+                      if (verdict(m, d).isNotEmpty)
+                        Text(verdict(m, d), style: picoSmall()),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(child: PicoSpark(d.lastDays(m, 14), m.glow.hi)),
+              ],
+            )
+          : ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 154),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(m.title, style: Glow.type(15, FontWeight.w700)),
+                  PicoNumber(show(m, d.value(m)), m.unit, size: 36),
+                  PicoSpark(d.lastDays(m, 14), m.glow.hi),
+                  if (verdict(m, d).isNotEmpty)
+                    Text(verdict(m, d), style: picoSmall()),
+                ],
+              ),
+            ),
     );
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(16, picoTop(c), 16, picoBottom(c)),
@@ -75,19 +93,30 @@ class _PicoTrendsState extends State<PicoTrends>
               ),
             ),
             const SizedBox(height: 12),
-            for (
-              var i = 0;
-              i < PicoMetric.values.length;
-              i += bigText(c) ? 1 : 2
-            ) ...[
+            for (final row
+                in bigText(c)
+                    ? [
+                        for (final m in PicoMetric.values) [m],
+                      ]
+                    : const [
+                        [PicoMetric.recovery, PicoMetric.sleep],
+                        [PicoMetric.strain, PicoMetric.hrv],
+                        [PicoMetric.heart],
+                        [PicoMetric.breathing, PicoMetric.skinTemp],
+                      ]) ...[
               IntrinsicHeight(
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(child: card(PicoMetric.values[i])),
-                    if (!bigText(c) && i + 1 < PicoMetric.values.length) ...[
+                    Expanded(
+                      child: card(
+                        row.first,
+                        wide: row.length == 1 && !bigText(c),
+                      ),
+                    ),
+                    if (row.length > 1) ...[
                       const SizedBox(width: 12),
-                      Expanded(child: card(PicoMetric.values[i + 1])),
+                      Expanded(child: card(row.last)),
                     ],
                   ],
                 ),

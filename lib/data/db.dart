@@ -4093,11 +4093,20 @@ class LocalDb {
   /// Upsert an auto-detected workout suggestion (id = "$date:$startSec").
   static Future<void> putWorkoutSuggestion(Map<String, dynamic> row) async {
     final db = await instance;
-    await db.insert(
-      'workout_suggestions',
-      row,
-      conflictAlgorithm: ConflictAlgorithm.ignore,
-    );
+    // A found workout's edges move as more of it arrives, so the same session
+    // can come back under a new id. One dismissed stays dismissed.
+    await db.transaction((txn) async {
+      const over = 'start_ts < ? AND end_ts > ?';
+      final at = [row['end_ts'], row['start_ts']];
+      final was = await txn.query(
+        'workout_suggestions',
+        where: over,
+        whereArgs: at,
+      );
+      if (was.any((r) => r['dismissed'] == 1)) return;
+      await txn.delete('workout_suggestions', where: over, whereArgs: at);
+      await txn.insert('workout_suggestions', row);
+    });
   }
 
   /// Active (not-yet-dismissed, not-yet-confirmed) suggestions, newest first.
@@ -8230,7 +8239,7 @@ class LocalDb {
       throw const FileSystemException('Backup file not found');
     }
     if (await sniffFile(path) != ImportContainer.gzip) {
-      return _mergeFromDbFile(path);
+      return _restore(path);
     }
     final work = await Directory.systemTemp.createTemp('openstrap_restore_');
     try {
@@ -8241,7 +8250,7 @@ class LocalDb {
           'That file unpacked to something that is not an OpenStrap database.',
         );
       }
-      return await _mergeFromDbFile(inflated);
+      return await _restore(inflated);
     } finally {
       // The inflated copy is a full second copy of the database, so it goes
       // whether the import worked or not.
@@ -8251,6 +8260,130 @@ class LocalDb {
         /* the OS reclaims the temp dir eventually */
       }
     }
+  }
+
+  /// A copy holding maths numbered above this build's comes from another app
+  /// (the old Edge), so only its past days are taken. Anything else is this
+  /// app's own backup and is merged whole.
+  static Future<Map<String, int>> _restore(String path) async {
+    final src = await openDatabase(path, readOnly: true);
+    try {
+      var newest = 0;
+      try {
+        newest =
+            Sqflite.firstIntValue(
+              await src.rawQuery('SELECT MAX(algo_version) FROM day_result'),
+            ) ??
+            0;
+      } on DatabaseException catch (e) {
+        if (!e.isNoSuchTableError()) rethrow;
+      }
+      if (newest > _servedAlgoCeiling) return await _mergeOldDays(src);
+    } finally {
+      await src.close();
+    }
+    return _mergeFromDbFile(path);
+  }
+
+  /// The first day Apple Health may be sent; older ones came from another app
+  /// that had already sent them.
+  static const healthExportFloorCursor = 'health_export_floor';
+
+  /// Add the days of an older copy that this phone has nothing for: nightly
+  /// numbers and day summaries only. Nothing already here is replaced, and no
+  /// bookmark, setting, pairing or raw row is taken.
+  static Future<Map<String, int>> _mergeOldDays(Database src) async {
+    final db = await instance;
+    final mine = {
+      for (final r in await db.rawQuery(
+        'SELECT day_id AS d FROM day_result '
+        'UNION SELECT date FROM metric_series '
+        'UNION SELECT date FROM metric_series_version',
+      ))
+        r['d'] as String,
+    };
+    const tables = {
+      'day_result': 'day_id',
+      'metric_series': 'date',
+      'metric_series_version': 'date',
+    };
+    Future<bool> has(String t) async => (await src.rawQuery(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+      [t],
+    )).isNotEmpty;
+
+    var last = '';
+    for (final t in tables.entries) {
+      if (!await has(t.key)) continue;
+      final max = (await src.rawQuery(
+        'SELECT MAX(${t.value}) AS d FROM ${t.key}',
+      )).first['d'];
+      if (max is String && max.compareTo(last) > 0) last = max;
+    }
+    final days = <String>{};
+    final counts = <String, int>{};
+    if (last.isEmpty) return {'_days': 0, '_old': 1};
+    // Written BEFORE the days, so a cut-short import cannot leave old nights
+    // waiting to be sent.
+    final d = DateTime.parse(last);
+    final floor = dayLabelOf(DateTime(d.year, d.month, d.day + 1));
+    final was = await getCursor(healthExportFloorCursor) ?? '';
+    if (floor.compareTo(was) > 0) {
+      await setCursor(healthExportFloorCursor, floor);
+    }
+
+    for (final t in tables.entries) {
+      if (!await has(t.key)) continue;
+      final cols = {
+        for (final c in await db.rawQuery('PRAGMA table_info(${t.key})'))
+          c['name'] as String,
+      };
+      var after = 0, copied = 0;
+      while (true) {
+        final page = await src.rawQuery(
+          'SELECT rowid AS _rowid, * FROM ${t.key} '
+          'WHERE rowid > ? ORDER BY rowid LIMIT 200',
+          [after],
+        );
+        if (page.isEmpty) break;
+        await db.transaction((txn) async {
+          for (final r in page) {
+            final day = r[t.value];
+            if (day is! String || mine.contains(day)) continue;
+            final version = r['algo_version'];
+            if (t.key == 'day_result' &&
+                version is num &&
+                version > _servedAlgoCeiling) {
+              continue;
+            }
+            final row = <String, Object?>{
+              for (final e in r.entries)
+                if (cols.contains(e.key)) e.key: e.value,
+            };
+            // Its raw rows stay in the file, so it can never be worked out
+            // again here.
+            if (t.key == 'day_result') row['finalized'] = 1;
+            final id = await txn.insert(
+              t.key,
+              row,
+              conflictAlgorithm: ConflictAlgorithm.ignore,
+            );
+            if (id != 0) {
+              copied++;
+              days.add(day);
+            }
+          }
+        });
+        after = (page.last['_rowid'] as num).toInt();
+      }
+      counts[t.key] = copied;
+    }
+    if ((counts['day_result'] ?? 0) > 0) {
+      await putComputeFreshness(kReencodeCursorKey, jsonEncode({}));
+    }
+    counts['_days'] = days.length;
+    counts['_old'] = 1;
+    return counts;
   }
 
   /// Merge every table [tables] names from the database file at [path] into

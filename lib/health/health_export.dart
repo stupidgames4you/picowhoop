@@ -761,6 +761,8 @@ class HealthExporter {
         await LocalDb.setCursor(_kRetryCursor, '');
       }
       final cursor = await LocalDb.getCursor('health_export_through') ?? '';
+      final floor =
+          await LocalDb.getCursor(LocalDb.healthExportFloorCursor) ?? '';
       final retryState = await _loadRetryState();
       var retryStateDirty = false;
       // METADATA ONLY — 400 days of payload is ~300 MB resident, measured, and
@@ -772,6 +774,7 @@ class HealthExporter {
       for (final row in rows) {
         final date = (row['day_id'] ?? row['date'])?.toString();
         if (date == null || date.isEmpty) continue;
+        if (date.compareTo(floor) < 0) continue;
         if (cursor.isNotEmpty && date.compareTo(cursor) <= 0) {
           // Passed by the cursor without ever being accepted: still owed.
           final owed = (retryState[date] as Map?)?['attempts'];

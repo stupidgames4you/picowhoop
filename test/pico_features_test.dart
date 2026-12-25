@@ -102,8 +102,10 @@ void main() {
       day: '2026-04-12',
       resp: breathing,
       skinDelta: -.4,
-      respSeries: history(n, 14),
-      series: {PicoMetric.skinTemp: history(n, 0)},
+      series: {
+        PicoMetric.breathing: history(n, 14),
+        PicoMetric.skinTemp: history(n, 0),
+      },
     );
     expect(healthCheck(sample(7, 14)).first.state, HealthCheckState.usual);
     expect(healthCheck(sample(7, 15.1)).first.state, HealthCheckState.unusual);
@@ -148,7 +150,7 @@ void main() {
       expect(d.targetLo, closeTo(strainPercent(9), .001));
       expect(d.targetHi, closeTo(strainPercent(14), .001));
       expect(d.usualStrainNow, closeTo(strainPercent(3), .001));
-      expect(d.respSeries, [(day: '2026-04-11', v: 14.5)]);
+      expect(d.series[PicoMetric.breathing], [(day: '2026-04-11', v: 14.5)]);
       expect(d.stress.score, 52);
       expect(d.stress.points.single.v, 52);
       expect(d.stress.hasStillMin, isTrue);
@@ -191,7 +193,6 @@ void main() {
         recovery: full ? const Metric(value: 70) : Metric.empty,
         strain: full ? const Metric(value: 10) : Metric.empty,
         skinDelta: full ? .2 : null,
-        respSeries: full ? history(8, 14) : [],
         series: full
             ? {
                 PicoMetric.hrv: history(14, 50),
@@ -199,6 +200,7 @@ void main() {
                 PicoMetric.sleep: history(14, 420),
                 PicoMetric.recovery: history(14, 70),
                 PicoMetric.strain: history(14, 40),
+                PicoMetric.breathing: history(8, 14),
                 PicoMetric.skinTemp: history(8, 0),
               }
             : {},

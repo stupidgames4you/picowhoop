@@ -193,4 +193,22 @@ void main() {
       'Still learning your usual.',
     );
   });
+
+  test('breathing is told against the usual in tenths', () {
+    PicoData d(double v) => PicoData(
+      day: '2026-04-14',
+      resp: v,
+      series: const {
+        PicoMetric.breathing: [
+          (day: '2026-04-11', v: 14.0),
+          (day: '2026-04-12', v: 14.2),
+          (day: '2026-04-13', v: 14.4),
+        ],
+      },
+    );
+    expect(verdict(PicoMetric.breathing, d(14.3)), 'About your usual');
+    expect(verdict(PicoMetric.breathing, d(15.4)), '1.2 above usual');
+    expect(verdict(PicoMetric.breathing, d(13.2)), '1.0 below usual');
+    expect(usualLine(PicoMetric.breathing, d(14.3)), 'Usual 14.2');
+  });
 }

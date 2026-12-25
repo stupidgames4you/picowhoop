@@ -621,6 +621,19 @@ class AppState extends ChangeNotifier {
     // Imported rows include derived day_result/metric_series → refresh rollups.
     try {
       await _derive.finalizeImport(_profile);
+      // Nights already here were scored without the older ones. Score them
+      // again so recovery appears now rather than at the next sync.
+      if (counts['_old'] == 1) {
+        final floor =
+            await LocalDb.getCursor(LocalDb.healthExportFloorCursor) ?? '';
+        final mine = {
+          for (final d in (await LocalDb.dayResultVersions()).keys)
+            if (d.compareTo(floor) >= 0) d,
+        };
+        if (mine.isNotEmpty) {
+          await _derive.runDays(_profile, mine, force: true);
+        }
+      }
     } catch (e) {
       importRollupError = '$e';
     }

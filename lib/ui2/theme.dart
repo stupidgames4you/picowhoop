@@ -488,7 +488,12 @@ class Glow {
   static const skinTemp =
       Glow(Color(0xFF8C4C0D), Color(0xFF432005), Color(0xFFFFD48A));
 
-  static const all = [recovery, sleep, strain, hrv, heart, skinTemp];
+  static const breathing =
+      Glow(Color(0xFF6B3A9C), Color(0xFF2C1548), Color(0xFFDCC4FF));
+
+  static const all = [
+    recovery, sleep, strain, hrv, heart, breathing, skinTemp, //
+  ];
 
   static const bg = Color(0xFF111412);
   static const card = Color(0xFF1D231F);

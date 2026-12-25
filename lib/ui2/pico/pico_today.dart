@@ -13,6 +13,7 @@ import 'pico_health.dart';
 import 'pico_feature_screens.dart';
 import 'pico_load.dart';
 import 'pico_parts.dart';
+import 'pico_workout.dart';
 
 ({double? value, String label}) heartReading(PicoData d, AppState? app) {
   if (app?.liveHrDeviceId != null) {
@@ -44,7 +45,8 @@ List<({double lo, double hi})?> heartWindow(
 class PicoToday extends StatefulWidget {
   final PicoData? data;
   final VoidCallback? onOpenSync;
-  const PicoToday({super.key, this.data, this.onOpenSync});
+  final PicoWorkoutData? workoutData;
+  const PicoToday({super.key, this.data, this.onOpenSync, this.workoutData});
   @override
   State<PicoToday> createState() => _PicoTodayState();
 }
@@ -264,12 +266,14 @@ class _PicoTodayState extends State<PicoToday>
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  metric(PicoMetric.skinTemp),
+                  metric(PicoMetric.breathing),
                   const SizedBox(width: 12),
-                  metric(PicoMetric.heart, now: true),
+                  metric(PicoMetric.skinTemp),
                 ],
               ),
             ),
+            const SizedBox(height: 12),
+            Row(children: [metric(PicoMetric.heart, now: true)]),
             const SizedBox(height: 12),
             IntrinsicHeight(
               child: Row(
@@ -340,6 +344,8 @@ class _PicoTodayState extends State<PicoToday>
                 ],
               ),
             ),
+            const SizedBox(height: 12),
+            PicoWorkoutsCard(data: widget.workoutData ?? (widget.data == null ? null : const PicoWorkoutData())),
             const SizedBox(height: 12),
             PicoCard(
               glow: d.needMin == null ? null : Glow.sleep,

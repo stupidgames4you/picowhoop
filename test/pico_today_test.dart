@@ -8,6 +8,8 @@ import 'package:openstrap_edge/ui2/pico/pico_parts.dart';
 import 'package:openstrap_edge/ui2/pico/pico_sync.dart';
 import 'package:openstrap_edge/ui2/pico/pico_today.dart';
 import 'package:openstrap_edge/ui2/pico/pico_trends.dart';
+import 'package:openstrap_edge/ui2/pico/pico_workout.dart';
+import 'package:openstrap_edge/ui2/screens/log_workout.dart' show Suggestion;
 import 'package:openstrap_edge/ui2/theme.dart';
 
 const example = PicoData(
@@ -132,6 +134,10 @@ void main() {
       const PicoSync(data: example),
       const PicoAppleHealth(data: example),
       const PicoSettings(),
+      const PicoWorkoutPicker(),
+      const PicoLiveWorkout(),
+      const PicoWorkoutReview(suggestion: Suggestion(id: 'test', startTs: 1700000000, endTs: 1700001800)),
+      const PicoSavedWorkout(row: {'id': 'test', 'start_ts': 1700000000, 'end_ts': 1700001800, 'type': 'walking'}),
     ]) {
       testWidgets('${screen.runtimeType} at scale $scale', (tester) async {
         await tester.pumpWidget(app(screen, scale: scale));

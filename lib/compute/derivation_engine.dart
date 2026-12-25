@@ -50,6 +50,7 @@ import 'hr_max.dart'
     show estimatedMaxHr, kHrFloorBpm, smoothedMaxHr, smoothedMinHr;
 import 'movement_floor_policy.dart' as mfp;
 import 'sleep_profile_policy.dart';
+import 'bout_stretch.dart';
 import 'derive_prepare.dart';
 import 'onehz_pipeline.dart';
 import 'step_cadence.dart';
@@ -1656,7 +1657,10 @@ import 'substrate.dart';
 // v92 — a day's strain keeps the highest point it reached instead of falling
 //      back through quiet hours (strain_so_far.dart). `scalars.strain` and
 //      `series.strain_curve` move; TRIMP and workout strain do not.
-const int kAlgoVersion = 92;
+//
+// v93 — a found workout is widened over the raised heart rate around it
+//      (bout_stretch.dart) and older suggestions it covers are replaced.
+const int kAlgoVersion = 93;
 /// The sibling SHAs this version was derived against, asserted against
 /// pubspec.yaml in test/db_serve_version_and_reads_test.dart.
 ///
@@ -7979,15 +7983,22 @@ class DerivationEngine {
       // entirely (HRR for already-saved sessions below still runs).
       final bouts = rhr == null
           ? const <ana.DetectedWorkout>[]
-          : (ana.autoDetectWorkouts(
-                hrTs: hrTs,
-                hrBpm: hrBpm,
-                restingBpm: rhr,
-                maxBpm: maxHr,
-                motion: motion,
-                savedSpans: savedSpans,
-              ).value ??
-              const <ana.DetectedWorkout>[]);
+          : stretchBouts(
+              ana.autoDetectWorkouts(
+                    hrTs: hrTs,
+                    hrBpm: hrBpm,
+                    restingBpm: rhr,
+                    maxBpm: maxHr,
+                    motion: motion,
+                    savedSpans: savedSpans,
+                  ).value ??
+                  const <ana.DetectedWorkout>[],
+              hrTs: hrTs,
+              hrBpm: hrBpm,
+              restingBpm: rhr,
+              maxBpm: maxHr,
+              savedSpans: savedSpans,
+            );
 
       // HRR per bout from the per-second HR tail bracketing each bout end.
       final drops = <double>[];

@@ -40,6 +40,7 @@ class _PicoDetailState extends State<PicoDetail>
       PicoMetric.hrv => const MetricDetail('hrv'),
       PicoMetric.heart => const MetricDetail('resting_hr'),
       PicoMetric.sleep => const SleepDetail(),
+      PicoMetric.breathing => const MetricDetail('resp_rate'),
       PicoMetric.skinTemp => const MetricDetail('skin_temp'),
     };
     final ranges = d == null
@@ -124,6 +125,12 @@ class _PicoDetailState extends State<PicoDetail>
             'Breathing rate',
             d.resp == null ? null : '${d.resp!.toStringAsFixed(1)} per min',
           );
+        case PicoMetric.breathing:
+          fact(
+            'Your usual',
+            d.usual(m) == null ? null : '${show(m, d.usual(m))} per min',
+          );
+          if (d.resp != null) fact('Measured', 'While asleep');
         case PicoMetric.skinTemp:
           fact(
             'Last night',
@@ -143,6 +150,7 @@ class _PicoDetailState extends State<PicoDetail>
         m == PicoMetric.sleep ||
         m == PicoMetric.hrv ||
         m == PicoMetric.heart ||
+        m == PicoMetric.breathing ||
         m == PicoMetric.strain;
     final infoTitle = sent
         ? (app?.healthSyncEnabled == false

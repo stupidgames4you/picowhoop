@@ -71,7 +71,7 @@ List<HealthCheckItem> healthCheck(PicoData d) {
   }
 
   return [
-    item('Breathing', d.resp, d.respSeries, 1),
+    item('Breathing', d.resp, d.series[PicoMetric.breathing] ?? const [], 1),
     item(
       'Resting heart rate',
       d.rhr.value?.toDouble(),
