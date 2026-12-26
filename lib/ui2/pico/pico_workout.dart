@@ -141,7 +141,7 @@ class _PicoWorkoutsCardState extends State<PicoWorkoutsCard>
         children: [
           Text('Workouts', style: Glow.type(15, FontWeight.w700)),
           if (d == null)
-            const PicoStatus(PicoState.working, 'Reading your workouts')
+            const SizedBox.shrink()
           else if (d.failed) ...[
             Text("Could not load workouts.", style: picoSmall()),
             PicoButton('Try again', onTap: reload),

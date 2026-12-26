@@ -275,7 +275,7 @@ class _PicoAppleHealthState extends State<PicoAppleHealth>
               Text("Your saved data couldn't be read.", style: picoBody()),
               PicoButton('Try again', onTap: loadPico),
             ] else if (loading)
-              const PicoStatus(PicoState.working, 'Reading your saved data')
+              const SizedBox.shrink()
             else if (d != null) ...[
               PicoRow(
                 'Sleep and awake times',
