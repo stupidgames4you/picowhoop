@@ -45,9 +45,13 @@ import 'profile.dart';
 typedef _Note = (String text, bool failed);
 
 /// Share a consistent snapshot and report the share sheet's actual result.
-Future<String> exportDatabaseCopy(BuildContext context) async {
+Future<String> exportDatabaseCopy(
+  BuildContext context, {
+  VoidCallback? onReady,
+}) async {
   final origin = shareOrigin(context);
   final path = await LocalDb.exportCopy();
+  onReady?.call();
   final result = await Share.shareXFiles([XFile(path)],
       subject: 'PicoWhoop database', sharePositionOrigin: origin);
   switch (result.status) {

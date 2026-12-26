@@ -4,6 +4,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../health/health_export.dart' show HealthLinkState;
 import '../../notify/notification_prefs.dart';
+import '../../data/db.dart';
 import '../../state/app_state.dart';
 import '../grammar.dart';
 import '../onboarding/welcome.dart'
@@ -13,6 +14,7 @@ import '../profile/settings.dart' show backToRoot;
 import '../screens/home_screen.dart' show go, watchAppOf;
 import '../theme.dart';
 import 'pico_parts.dart';
+import 'pico_progress.dart';
 import 'pico_sync.dart';
 
 class PicoSettings extends StatefulWidget {
@@ -27,6 +29,21 @@ class PicoSettings extends StatefulWidget {
 class _PicoSettingsState extends State<PicoSettings> {
   NotificationPrefs? _prefs;
   String? _version, _note;
+
+  /// The save or restore last started, and how it went, shown under its row.
+  String? _job;
+  PicoState _state = PicoState.working;
+  String _progress = '';
+
+  void _show(String job, PicoState state, String text) {
+    if (!mounted) return;
+    setState(() {
+      _job = job;
+      _state = state;
+      _progress = text;
+    });
+  }
+
   bool _busy = false,
       _savingAlerts = false,
       _deleting = false,
@@ -83,11 +100,36 @@ class _PicoSettingsState extends State<PicoSettings> {
       _busy = true;
       _note = null;
     });
+    _show('save', PicoState.working, 'Writing your copy. Keep PicoWhoop open.');
     try {
-      final note = await exportDatabaseCopy(context);
-      if (mounted) setState(() => _note = note);
+      final bytes = await LocalDb.databaseFileBytes().catchError((_) => 0);
+      if (bytes > 0) {
+        _show(
+          'save',
+          PicoState.working,
+          'Writing your copy, about ${(bytes / 1e6).ceil()} MB. Keep PicoWhoop open.',
+        );
+      }
+      if (!mounted) return;
+      final note = await exportDatabaseCopy(
+        context,
+        onReady: () => _show(
+          'save',
+          PicoState.working,
+          'Your copy is ready. Choose where to save it.',
+        ),
+      );
+      _show(
+        'save',
+        note.startsWith('Database shared') ? PicoState.done : PicoState.failed,
+        note.startsWith('Database shared')
+            ? 'Done. Your copy was saved or shared.'
+            : note.startsWith('Sharing cancelled')
+            ? 'Cancelled. No copy was saved.'
+            : "The copy was made, but the iPhone didn't say whether it was saved.",
+      );
     } catch (_) {
-      if (mounted) setState(() => _note = 'Could not save a copy. Try again.');
+      _show('save', PicoState.failed, 'Could not save a copy. Try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -114,7 +156,7 @@ class _PicoSettingsState extends State<PicoSettings> {
                 Text('Restore a copy?', style: picoHead()),
                 const SizedBox(height: 8),
                 Text(
-                  'Where the copy and this iPhone both have a reading, the copy replaces it. Everything else here stays.',
+                  'Where the copy and this iPhone both have a reading, the copy replaces it. Everything else here stays. From an old Edge copy, only missing days are added.',
                   style: picoBody(Glow.mut),
                 ),
                 const SizedBox(height: 22),
@@ -137,16 +179,24 @@ class _PicoSettingsState extends State<PicoSettings> {
     setState(() {
       _busy = true;
       _note = null;
+      _job = null;
     });
     String? note;
+    var ok = false;
     try {
       final picked = await FilePicker.platform.pickFiles();
       final path = picked?.files.single.path;
       if (path == null || !mounted) return;
+      _show(
+        'restore',
+        PicoState.working,
+        'Restoring: reading your copy. Keep PicoWhoop open.',
+      );
       final r = await runImport(app, [
         path,
       ], askPassphrase: () => askBackupPassphrase(context));
-      note = r.readError != null || r.nothingLanded
+      ok = r.readError == null && !r.nothingLanded;
+      note = !ok
           ? 'Nothing was restored. Choose a copy saved from PicoWhoop.'
           : 'Restored ${r.days} ${r.days == 1 ? 'day' : 'days'}.';
     } on PassphraseCancelled {
@@ -155,10 +205,10 @@ class _PicoSettingsState extends State<PicoSettings> {
       note = 'Could not restore that copy. Your data here is unchanged.';
     } finally {
       if (mounted) {
-        setState(() {
-          _busy = false;
-          _note = note;
-        });
+        setState(() => _busy = false);
+        if (note != null) {
+          _show('restore', ok ? PicoState.done : PicoState.failed, note);
+        }
       }
     }
   }
@@ -305,20 +355,35 @@ class _PicoSettingsState extends State<PicoSettings> {
             group([
               PicoRow(
                 'Save a copy of my data',
-                sub: _busy ? 'Working on it...' : 'Share a complete copy',
+                sub: 'Share a complete copy',
                 onTap: _busy ? null : _export,
               ),
+              if (_job == 'save') PicoStatus(_state, _progress),
               PicoRow(
                 'Restore a copy',
                 sub:
                     'One is kept on this iPhone daily, until you delete the app',
                 onTap: _busy ? null : _restore,
               ),
+              if (_job == 'restore')
+                if (_state == PicoState.working && app?.deriving == true)
+                  PicoStatus(
+                    _state,
+                    'Restoring. ${syncProgress(app)?.line ?? 'Working out your numbers'}.',
+                    value: syncProgress(app)?.value,
+                  )
+                else
+                  PicoStatus(_state, _progress),
               PicoRow(
                 'Delete everything',
-                sub: _deleting ? 'Deleting...' : 'Erases all data in PicoWhoop',
+                sub: 'Erases all data in PicoWhoop',
                 onTap: _deleting ? null : _delete,
               ),
+              if (_deleting)
+                const PicoStatus(
+                  PicoState.working,
+                  'Deleting your data from this iPhone',
+                ),
             ]),
             if (_note != null)
               Padding(

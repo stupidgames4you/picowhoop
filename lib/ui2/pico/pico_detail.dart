@@ -191,7 +191,10 @@ class _PicoDetailState extends State<PicoDetail>
                   PicoBack(m == PicoMetric.heart ? 'Heart rate' : m.title),
                   const SizedBox(height: 20),
                   if (loading)
-                    const CircularProgressIndicator()
+                    const PicoStatus(
+                      PicoState.working,
+                      'Reading your saved data',
+                    )
                   else if (failed || d == null) ...[
                     Text("Your saved data couldn't be read.", style: picoSub()),
                     PicoButton('Try again', onTap: loadPico),

@@ -141,7 +141,7 @@ class _PicoWorkoutsCardState extends State<PicoWorkoutsCard>
         children: [
           Text('Workouts', style: Glow.type(15, FontWeight.w700)),
           if (d == null)
-            Text('Loading workouts', style: picoSmall())
+            const PicoStatus(PicoState.working, 'Reading your workouts')
           else if (d.failed) ...[
             Text("Could not load workouts.", style: picoSmall()),
             PicoButton('Try again', onTap: reload),
@@ -202,6 +202,7 @@ class _PicoWorkoutReviewState extends State<PicoWorkoutReview> {
   late int start, end;
   String sport = 'general_workout', error = '';
   bool busy = false;
+  String doing = '';
   @override
   void initState() {
     super.initState();
@@ -220,6 +221,7 @@ class _PicoWorkoutReviewState extends State<PicoWorkoutReview> {
     }
     setState(() {
       busy = true;
+      doing = 'Saving your workout';
       error = '';
     });
     var saved = false;
@@ -230,6 +232,7 @@ class _PicoWorkoutReviewState extends State<PicoWorkoutReview> {
         type: sport,
       );
       saved = true;
+      if (mounted) setState(() => doing = 'Saved. Updating Apple Health');
       await HealthExporter.exportWorkoutId(result['workout_id'] as String?);
       await LocalDb.dismissWorkoutSuggestion(widget.suggestion.id);
       widget.onChanged?.call();
@@ -262,6 +265,7 @@ class _PicoWorkoutReviewState extends State<PicoWorkoutReview> {
     if (busy) return;
     setState(() {
       busy = true;
+      doing = 'Removing this from the list';
       error = '';
     });
     try {
@@ -326,6 +330,7 @@ class _PicoWorkoutReviewState extends State<PicoWorkoutReview> {
         onTap: () => setState(() => sport = key),
       ),
     if (error.isNotEmpty) Text(error, style: picoBody()),
+    if (busy) PicoStatus(PicoState.working, doing),
     PicoButton('Save workout', onTap: busy ? null : save),
     Text(
       'Saving also sends it to Apple Health when that is on.',
@@ -417,6 +422,7 @@ class _PicoSavedWorkoutState extends State<PicoSavedWorkout> {
       Text('A copy already in Apple Health stays there.', style: picoSmall()),
       const SizedBox(height: 12),
       if (error.isNotEmpty) Text(error, style: picoBody()),
+      if (busy) const PicoStatus(PicoState.working, 'Removing your workout'),
       PicoButton(
         'Remove workout',
         onTap: busy
@@ -464,6 +470,7 @@ class _PicoLiveWorkoutState extends State<PicoLiveWorkout> {
   LiveWorkoutState? finished;
   String error = '';
   bool busy = false;
+  String doing = '';
   @override
   Widget build(BuildContext context) {
     final app = watchAppOf(context);
@@ -495,6 +502,8 @@ class _PicoLiveWorkoutState extends State<PicoLiveWorkout> {
           ),
         ],
         if (error.isNotEmpty) Text(error, style: picoBody()),
+        if (busy) PicoStatus(PicoState.working, doing),
+        if (finished != null) const PicoStatus(PicoState.done, 'Workout saved'),
         if (finished != null)
           PicoButton('Done', onTap: () => Navigator.of(context).pop())
         else if (w != null && app != null) ...[
@@ -505,6 +514,7 @@ class _PicoLiveWorkoutState extends State<PicoLiveWorkout> {
                 : () async {
                     setState(() {
                       busy = true;
+                      doing = 'Saving your workout';
                       error = '';
                     });
                     try {
@@ -542,7 +552,10 @@ class _PicoLiveWorkoutState extends State<PicoLiveWorkout> {
                     if (!mounted) return;
                     final id = w.workoutId;
                     if (id == null) return;
-                    setState(() => busy = true);
+                    setState(() {
+                      busy = true;
+                      doing = 'Discarding this workout';
+                    });
                     try {
                       await app.deleteWorkout(id);
                       widget.onChanged?.call();

@@ -9,6 +9,7 @@ import '../theme.dart';
 import 'pico_data.dart';
 import 'pico_load.dart';
 import 'pico_parts.dart';
+import 'pico_progress.dart';
 
 String syncHeadline(AppState? a, {PicoData? data}) {
   if (a?.refreshing == true) return 'Updating';
@@ -128,6 +129,13 @@ class _PicoSyncState extends State<PicoSync>
                   syncHeadline(a, data: loading || failed ? null : d),
                   style: Glow.type(22, FontWeight.w700),
                 ),
+                if (syncProgress(a) case final p?)
+                  PicoStatus(PicoState.working, p.line, value: p.value)
+                else if (a?.manualSyncPhase == ManualSyncPhase.complete)
+                  const PicoStatus(PicoState.done, 'Done')
+                else if (a?.manualSyncPhase == ManualSyncPhase.failed ||
+                    a?.manualSyncPhase == ManualSyncPhase.interrupted)
+                  const PicoStatus(PicoState.failed, 'Not finished'),
                 const SizedBox(height: 20),
                 PicoButton(
                   a?.isPaired == false
@@ -267,7 +275,7 @@ class _PicoAppleHealthState extends State<PicoAppleHealth>
               Text("Your saved data couldn't be read.", style: picoBody()),
               PicoButton('Try again', onTap: loadPico),
             ] else if (loading)
-              const Center(child: CircularProgressIndicator())
+              const PicoStatus(PicoState.working, 'Reading your saved data')
             else if (d != null) ...[
               PicoRow(
                 'Sleep and awake times',

@@ -77,7 +77,7 @@ class _PicoTrendsState extends State<PicoTrends>
         children: [
           const PicoTitle('Trends', 'Last 14 days'),
           if (loading)
-            const Center(child: CircularProgressIndicator())
+            const PicoStatus(PicoState.working, 'Reading your saved data')
           else if (failed || d == null) ...[
             Text("Your saved data couldn't be read.", style: picoBody()),
             PicoButton('Try again', onTap: loadPico),

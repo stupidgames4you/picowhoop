@@ -7,7 +7,9 @@ import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../grammar.dart';
-import '../screens/home_screen.dart' show go;
+import '../../state/app_state.dart' show ManualSyncPhase;
+import 'pico_progress.dart';
+import '../screens/home_screen.dart' show go, watchAppOf;
 import '../theme.dart';
 import 'pico_data.dart';
 import 'pico_settings.dart';
@@ -167,7 +169,15 @@ class PicoTitle extends StatelessWidget {
             ],
           ),
         ),
-        if (showAction) PicoUpdating(active: updating),
+        if (showAction)
+          PicoUpdating(
+            active: updating || watchAppOf(c)?.refreshing == true,
+            step: syncWord(watchAppOf(c)),
+            failed: const {
+              ManualSyncPhase.failed,
+              ManualSyncPhase.interrupted,
+            }.contains(watchAppOf(c)?.manualSyncPhase),
+          ),
         if (showAction)
           Pressable(
             semanticLabel: 'Settings',
@@ -189,9 +199,19 @@ class PicoTitle extends StatelessWidget {
   );
 }
 
+/// The quiet sign at the top of a tab: it turns and says so while anything is
+/// being fetched, worked out or sent, then says how it ended and goes away.
 class PicoUpdating extends StatefulWidget {
-  final bool active;
-  const PicoUpdating({super.key, required this.active});
+  final bool active, failed;
+
+  /// One or two words for the step that is running.
+  final String step;
+  const PicoUpdating({
+    super.key,
+    required this.active,
+    this.failed = false,
+    this.step = 'Updating',
+  });
   @override
   State<PicoUpdating> createState() => _PicoUpdatingState();
 }
@@ -200,7 +220,7 @@ class _PicoUpdatingState extends State<PicoUpdating>
     with SingleTickerProviderStateMixin {
   late final AnimationController controller;
   Timer? timer;
-  bool visible = false;
+  bool visible = false, done = false;
 
   @override
   void initState() {
@@ -236,15 +256,21 @@ class _PicoUpdatingState extends State<PicoUpdating>
     if (widget.active) {
       timer?.cancel();
       visible = true;
+      done = false;
       syncAnimation();
     } else if (oldWidget.active) {
       timer?.cancel();
+      // A short wait, so one step ending just before the next does not flicker.
       timer = Timer(Motion.updatingHold, () {
         if (!mounted) return;
         setState(() {
           visible = false;
+          done = true;
         });
         syncAnimation();
+        timer = Timer(Motion.updatingDone, () {
+          if (mounted) setState(() => done = false);
+        });
       });
     }
   }
@@ -257,24 +283,93 @@ class _PicoUpdatingState extends State<PicoUpdating>
   }
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    width: 36,
-    child: visible
-        ? Semantics(
-            label: 'Updating',
-            child: ExcludeSemantics(
-              child: RotationTransition(
-                turns: controller,
-                child: const Icon(
-                  LucideIcons.refreshCw,
-                  size: 19,
-                  color: Glow.mut,
-                ),
-              ),
-            ),
+  Widget build(BuildContext context) {
+    if (!visible && !done) return const SizedBox.shrink();
+    final bad = done && widget.failed;
+    final color = bad ? Glow.heart.hi : Glow.lime;
+    final word = visible ? widget.step : (bad ? 'Not finished' : 'Done');
+    final Widget icon = visible
+        ? RotationTransition(
+            turns: controller,
+            child: Icon(LucideIcons.refreshCw, size: 19, color: color),
           )
-        : null,
-  );
+        : Icon(
+            bad ? LucideIcons.circleAlert : LucideIcons.check,
+            size: 19,
+            color: color,
+          );
+    return Semantics(
+      label: word,
+      liveRegion: true,
+      child: ExcludeSemantics(
+        child: Padding(
+          padding: const EdgeInsets.only(right: 10),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              icon,
+              if (!bigText(context)) ...[
+                const SizedBox(width: 6),
+                Text(word, style: picoSmall(color)),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// How an action is going, right under the thing that was tapped.
+enum PicoState { working, done, failed }
+
+class PicoStatus extends StatelessWidget {
+  final PicoState state;
+  final String text;
+
+  /// Share done, 0 to 1, when it is known.
+  final double? value;
+  const PicoStatus(this.state, this.text, {super.key, this.value});
+
+  @override
+  Widget build(BuildContext c) {
+    final color = state == PicoState.failed ? Glow.heart.hi : Glow.lime;
+    return Semantics(
+      liveRegion: true,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (state != PicoState.working) ...[
+                  Icon(
+                    state == PicoState.done
+                        ? LucideIcons.check
+                        : LucideIcons.circleAlert,
+                    size: 20,
+                    color: color,
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Expanded(child: Text(text, style: picoBody(Glow.ink))),
+              ],
+            ),
+            if (state == PicoState.working) ...[
+              const SizedBox(height: 8),
+              LinearProgressIndicator(
+                value: value,
+                color: color,
+                backgroundColor: Glow.line,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// Recovery as a leaf that fills from its stem. Null draws the empty leaf.

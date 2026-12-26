@@ -401,6 +401,7 @@ class Motion {
   static const breath = Duration(seconds: 5);
   static const updatingTurn = Duration(seconds: 1);
   static const updatingHold = Duration(milliseconds: 1500);
+  static const updatingDone = Duration(seconds: 4);
 }
 
 /// Collapse [d] to zero when the user has asked for reduced motion. Every

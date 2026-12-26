@@ -221,7 +221,7 @@ class _PicoTodayState extends State<PicoToday>
           ),
           if (rebuilt != null) ...[rebuilt, const SizedBox(height: 12)],
           if (loading)
-            const SizedBox.shrink()
+            const PicoStatus(PicoState.working, 'Reading your saved data')
           else if (failed || d == null) ...[
             Text("Your saved data couldn't be read.", style: picoBody()),
             const SizedBox(height: 12),
@@ -345,7 +345,11 @@ class _PicoTodayState extends State<PicoToday>
               ),
             ),
             const SizedBox(height: 12),
-            PicoWorkoutsCard(data: widget.workoutData ?? (widget.data == null ? null : const PicoWorkoutData())),
+            PicoWorkoutsCard(
+              data:
+                  widget.workoutData ??
+                  (widget.data == null ? null : const PicoWorkoutData()),
+            ),
             const SizedBox(height: 12),
             PicoCard(
               glow: d.needMin == null ? null : Glow.sleep,
